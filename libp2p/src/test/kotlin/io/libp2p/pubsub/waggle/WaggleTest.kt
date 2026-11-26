@@ -1,0 +1,321 @@
+package io.libp2p.pubsub.waggle
+
+import io.libp2p.core.Connection
+import io.libp2p.core.PeerId
+import io.libp2p.core.Stream
+import io.libp2p.core.multistream.ProtocolBinding
+import io.libp2p.protocol.Identify
+import io.libp2p.tools.HostFactory
+import io.libp2p.tools.TestHost
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import java.time.Duration
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+
+class WaggleTest {
+    private val topic = "test-topic".toByteArray()
+    private val hostFactory = HostFactory().also { it.muxLogLevel = null }
+
+    private class Message(val peer: PeerId, val objectId: ByteArray, val metadata: ByteArray?, val pieces: ByteArray?)
+
+    private inner class Node(config: WaggleConfig = WaggleConfig()) {
+        val waggle = Waggle(config)
+        val messages = CopyOnWriteArrayList<Message>()
+        val subscribedPeers = CopyOnWriteArrayList<PeerId>()
+        val unsubscribedPeers = CopyOnWriteArrayList<PeerId>()
+
+        /** willRetry of every onStreamFailed, in order. */
+        val streamFailures = CopyOnWriteArrayList<Boolean>()
+        val host: TestHost
+
+        init {
+            waggle.addListener(object : WaggleEventListener {
+                override fun onSubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {
+                    subscribedPeers += peer
+                }
+
+                override fun onUnsubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {
+                    unsubscribedPeers += peer
+                }
+
+                override fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {
+                    streamFailures += willRetry
+                }
+            })
+            hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), waggle)
+            host = hostFactory.createHost()
+        }
+
+        val peerId: PeerId get() = host.peerId
+
+        fun connect(other: Node): Connection =
+            host.host.network.connect(other.host.peerId, other.host.listenAddress).get(5, TimeUnit.SECONDS)
+
+        /** Network.connect reuses an existing connection, so a second one is dialed via the transport. */
+        fun dialAdditionalConnection(other: Node): Connection {
+            val network = host.host.network
+            val addr = other.host.listenAddress.withP2P(other.host.peerId)
+            val transport = network.transports.first { it.handles(addr) }
+            val conn = transport.dial(addr, network.connectionHandler).get(5, TimeUnit.SECONDS)
+            waitFor("second connection") {
+                other.host.host.network.connections.count { it.secureSession().remoteId == host.peerId } == 2
+            }
+            return conn
+        }
+
+        fun subscribe(t: ByteArray = topic) {
+            waggle.subscribe(t) { peer, _, objectId, metadata, pieces ->
+                messages += Message(peer, objectId, metadata, pieces)
+            }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun send(to: Node, objectId: Int, metadata: ByteArray?, pieces: ByteArray?, t: ByteArray = topic) {
+            waggle.send(t, to.peerId, byteArrayOf(objectId.toByte()), metadata, pieces).get(5, TimeUnit.SECONDS)
+        }
+
+        fun trySend(to: PeerId, pieces: ByteArray): Throwable? =
+            runCatching { waggle.send(topic, to, byteArrayOf(1), null, pieces).get(5, TimeUnit.SECONDS) }
+                .exceptionOrNull()?.cause
+    }
+
+    @AfterEach
+    fun cleanup() {
+        hostFactory.shutdown()
+    }
+
+    private fun waitFor(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "Timed out waiting for: $what" }
+            Thread.sleep(20)
+        }
+    }
+
+    private fun subscribeBoth(a: Node, b: Node) {
+        a.subscribe()
+        b.subscribe()
+        waitFor("mutual subscription") { a.subscribedPeers.size == 1 && b.subscribedPeers.size == 1 }
+    }
+
+    @Test
+    fun `messages flow both ways and keep absent and empty fields apart`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        // The future completes once the frame is written.
+        a.send(b, 1, byteArrayOf(), null)
+        a.send(b, 1, null, byteArrayOf(7, 8))
+        b.send(a, 2, byteArrayOf(3), byteArrayOf(4))
+
+        waitFor("b got both frames") { b.messages.size == 2 }
+        assertThat(b.messages[0].peer).isEqualTo(a.peerId)
+        assertThat(b.messages[0].objectId).containsExactly(1)
+        assertThat(b.messages[0].metadata).isEmpty()
+        assertThat(b.messages[0].pieces).isNull()
+        assertThat(b.messages[1].metadata).isNull()
+        assertThat(b.messages[1].pieces).containsExactly(7, 8)
+
+        waitFor("a got its frame") { a.messages.size == 1 }
+        assertThat(a.messages[0].objectId).containsExactly(2)
+        assertThat(a.messages[0].metadata).containsExactly(3)
+        assertThat(a.messages[0].pieces).containsExactly(4)
+
+        // Nothing is answered or forwarded on the application's behalf.
+        Thread.sleep(200)
+        assertThat(a.messages).hasSize(1)
+        assertThat(b.messages).hasSize(2)
+    }
+
+    @Test
+    fun `messages to a peer arrive in the order they were sent`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        val sends = (0 until 200).map { a.waggle.send(topic, b.peerId, byteArrayOf(it.toByte()), null, ByteArray(1000)) }
+        CompletableFuture.allOf(*sends.toTypedArray()).get(5, TimeUnit.SECONDS)
+
+        waitFor("all delivered") { b.messages.size == 200 }
+        assertThat(b.messages.map { it.objectId[0] }).isEqualTo((0 until 200).map { it.toByte() })
+    }
+
+    @Test
+    fun `a node can send on a topic it does not follow`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        b.subscribe()
+        waitFor("a sees b's subscription") { a.subscribedPeers.size == 1 }
+        assertThat(a.waggle.subscribers(topic).get()).containsExactly(b.peerId)
+
+        a.send(b, 9, null, byteArrayOf(9))
+
+        waitFor("b got the frame") { b.messages.size == 1 }
+    }
+
+    @Test
+    fun `sending to a peer that is not subscribed fails`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        a.subscribe()
+        waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
+
+        // b follows nothing, and a stranger is not even connected.
+        assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(PeerNotSubscribedException::class.java)
+        assertThat(a.trySend(PeerId.random(), byteArrayOf(1))).isInstanceOf(PeerNotSubscribedException::class.java)
+    }
+
+    @Test
+    fun `subscribing twice to a topic fails`() {
+        val a = Node()
+        a.subscribe()
+
+        val second = runCatching { a.subscribe() }.exceptionOrNull()?.cause
+
+        assertThat(second).isInstanceOf(IllegalStateException::class.java)
+    }
+
+    @Test
+    fun `unsubscribing closes the stream and only that direction`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        b.waggle.unsubscribe(topic).get()
+
+        waitFor("a sees b unsubscribe") { a.unsubscribedPeers.size == 1 }
+        assertThat(a.waggle.subscribers(topic).get()).isEmpty()
+        // b still serves a: a's own subscription stream is untouched.
+        assertThat(b.waggle.subscribers(topic).get()).containsExactly(a.peerId)
+        b.send(a, 1, null, byteArrayOf(1))
+        waitFor("a still receives") { a.messages.size == 1 }
+        // An unsubscribe is our own doing, not a stream failure.
+        assertThat(b.streamFailures).isEmpty()
+        assertThat(a.streamFailures).isEmpty()
+    }
+
+    @Test
+    fun `a subscription the remote closed is reopened after a backoff`() {
+        var accept = false
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)))
+        val b = Node(WaggleConfig(topicFilter = { accept }))
+        a.connect(b)
+        a.subscribe()
+
+        waitFor("first rejection") { a.streamFailures.isNotEmpty() }
+        assertThat(a.streamFailures.first()).isTrue()
+        assertThat(b.subscribedPeers).isEmpty()
+
+        accept = true
+        waitFor("subscription after retry") { b.subscribedPeers.size == 1 }
+        b.send(a, 4, null, byteArrayOf(4))
+        waitFor("delivery on the reopened stream") { a.messages.size == 1 }
+    }
+
+    @Test
+    fun `a subscription stream the remote stops writing on is treated as closed`() {
+        // A peer that accepts the stream and only closes its write side. This is how a QUIC stream
+        // the remote dropped looks to us, where a muxer would have reset it.
+        val halfCloser = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch ->
+            (ch as Stream).closeWrite()
+            CompletableFuture.completedFuture(Unit)
+        }
+        hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), halfCloser)
+        val remote = hostFactory.createHost()
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10), maxReopenAttempts = 1))
+        a.host.host.network.connect(remote.peerId, remote.listenAddress).get(5, TimeUnit.SECONDS)
+
+        a.subscribe()
+
+        // Reported, reopened once, and given up on: the stream is not left half-open.
+        waitFor("gave up") { a.streamFailures.lastOrNull() == false }
+        assertThat(a.streamFailures).containsExactly(true, false)
+    }
+
+    @Test
+    fun `reopening gives up after the configured attempts`() {
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10), maxReopenAttempts = 2))
+        val b = Node(WaggleConfig(topicFilter = { false }))
+        a.connect(b)
+        a.subscribe()
+
+        waitFor("gave up") { a.streamFailures.lastOrNull() == false }
+        // The first open plus two retries, the last one reported as final.
+        assertThat(a.streamFailures).containsExactly(true, true, false)
+        Thread.sleep(200)
+        assertThat(a.streamFailures).hasSize(3)
+    }
+
+    @Test
+    fun `two connections to a peer carry one subscription which survives closing its connection`() {
+        val a = Node()
+        val b = Node()
+        val first = a.connect(b)
+        val second = a.dialAdditionalConnection(b)
+        subscribeBoth(a, b)
+        Thread.sleep(300)
+        // One subscription each way, despite two connections.
+        assertThat(a.subscribedPeers).hasSize(1)
+        assertThat(b.subscribedPeers).hasSize(1)
+
+        // Close the connection the subscriptions are on: they move to the other one.
+        first.close().get(5, TimeUnit.SECONDS)
+        waitFor("resubscribed on the remaining connection") { a.subscribedPeers.size == 2 && b.subscribedPeers.size == 2 }
+        assertThat(second.closeFuture().isDone).isFalse()
+
+        b.send(a, 2, null, byteArrayOf(2))
+        waitFor("delivery after failover") { a.messages.size == 1 }
+    }
+
+    @Test
+    fun `an inbound stream that never sends its handshake is closed`() {
+        val a = Node()
+        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofMillis(200)))
+        a.connect(b)
+        // Open a /waggle/1.0 stream to b and say nothing.
+        val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch) }
+        val stream = silent.dial(a.host.host, b.peerId, b.host.listenAddress).stream.get(5, TimeUnit.SECONDS)
+
+        waitFor("silent stream closed") { stream.closeFuture().isDone }
+        assertThat(b.subscribedPeers).isEmpty()
+    }
+
+    @Test
+    fun `a frame larger than the limit is refused and not sent`() {
+        val a = Node(WaggleConfig(maxFrameSize = 16))
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        // 13 bytes of pieces plus tag and length, on top of the 3 bytes of the object id: 18 bytes.
+        assertThat(a.trySend(b.peerId, ByteArray(13))).isInstanceOf(IllegalArgumentException::class.java)
+        // 11 bytes of pieces make exactly 16.
+        assertThat(a.trySend(b.peerId, ByteArray(11))).isNull()
+
+        waitFor("the frame at the limit arrives") { b.messages.size == 1 }
+        Thread.sleep(200)
+        assertThat(b.messages).hasSize(1)
+    }
+
+    @Test
+    fun `a full connection queue refuses the send`() {
+        // A one-byte budget admits nothing: every send is refused before it reaches the stream.
+        val a = Node(WaggleConfig(maxQueuedBytesPerConnection = 1))
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(QueueFullException::class.java)
+
+        Thread.sleep(200)
+        assertThat(b.messages).isEmpty()
+    }
+}
