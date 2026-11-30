@@ -9,15 +9,23 @@ import java.util.concurrent.ScheduledExecutorService
 
 const val DEFAULT_MAX_SEEN_MESSAGES_LIMIT: Int = 10000
 
-class FloodRouter(executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()) : AbstractRouter(
+class FloodRouter(
+    executor: ScheduledExecutorService,
+    subscriptionFilter: TopicSubscriptionFilter
+) : AbstractRouter(
     protocol = PubsubProtocol.Floodsub,
     executor = executor,
-    subscriptionFilter = TopicSubscriptionFilter.AllowAllTopicSubscriptionFilter(),
+    subscriptionFilter = subscriptionFilter,
     maxMsgSize = Int.MAX_VALUE,
     messageFactory = { DefaultPubsubMessage(it) },
     seenMessages = LRUSeenCache(SimpleSeenCache(), DEFAULT_MAX_SEEN_MESSAGES_LIMIT),
     messageValidator = NOP_ROUTER_VALIDATOR
 ) {
+
+    // Kept as its own constructor so callers compiled against the single-argument one still link.
+    @JvmOverloads
+    constructor(executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()) :
+        this(executor, defaultTopicSubscriptionFilter())
 
     // msg: validated unseen messages received from api
     override fun broadcastOutbound(msg: PubsubMessage): CompletableFuture<Unit> {

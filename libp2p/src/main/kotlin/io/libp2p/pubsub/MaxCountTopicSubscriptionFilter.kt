@@ -18,15 +18,19 @@ class MaxCountTopicSubscriptionFilter(
         val filteredSubscriptions =
             delegateFilter.filterIncomingSubscriptions(subscriptions, currentlySubscribedTopics)
 
-        var unsubscribed = 0
-        var newSubscribed = 0
-        filteredSubscriptions.forEach { subscription: PubsubSubscription ->
-            val currentlySubscribed = currentlySubscribedTopics.contains(subscription.topic)
-            if (subscription.subscribe && !currentlySubscribed) newSubscribed++
-            if (!subscription.subscribe && currentlySubscribed) unsubscribed++
+        // Subscriptions are applied in order, so only the last entry for a topic decides
+        // whether the peer ends up subscribed to it.
+        val lastActions = HashMap<Topic, Boolean>()
+        filteredSubscriptions.forEach { lastActions[it.topic] = it.subscribe }
+
+        var subscribedDelta = 0
+        lastActions.forEach { (topic, subscribe) ->
+            val currentlySubscribed = currentlySubscribedTopics.contains(topic)
+            if (subscribe && !currentlySubscribed) subscribedDelta++
+            if (!subscribe && currentlySubscribed) subscribedDelta--
         }
 
-        if (currentlySubscribedTopics.size + newSubscribed - unsubscribed > maxSubscribedTopics) {
+        if (currentlySubscribedTopics.size + subscribedDelta > maxSubscribedTopics) {
             throw InvalidMessageException("Too many subscribed topics")
         }
         return filteredSubscriptions

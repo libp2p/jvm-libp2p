@@ -140,6 +140,56 @@ internal class MaxCountTopicSubscriptionFilterTest {
         assertThat(result).isEqualTo(subscriptions)
     }
 
+    @Test
+    fun `reject requests that resubscribe to make room for new topics`() {
+        val current = (1..10).map { "allow_$it" }
+        assertThrows<InvalidMessageException> {
+            filter.filterIncomingSubscriptions(
+                listOf(
+                    PubsubSubscription("allow_1", false),
+                    PubsubSubscription("allow_2", false),
+                    PubsubSubscription("allow_1", true),
+                    PubsubSubscription("allow_2", true),
+                    PubsubSubscription("allow_11", true),
+                ),
+                current
+            )
+        }
+    }
+
+    @Test
+    fun `allow requests that replace topics at the limit`() {
+        val subscriptions = listOf(
+            PubsubSubscription("allow_1", false),
+            PubsubSubscription("allow_2", false),
+            PubsubSubscription("allow_11", true),
+            PubsubSubscription("allow_12", true),
+        )
+        val result = filter.filterIncomingSubscriptions(subscriptions, (1..10).map { "allow_$it" })
+        assertThat(result).isEqualTo(subscriptions)
+    }
+
+    @Test
+    fun `count a topic repeated in one request once`() {
+        val subscriptions = listOf(
+            PubsubSubscription("allow_10", true),
+            PubsubSubscription("allow_10", true),
+            PubsubSubscription("allow_10", true),
+        )
+        val result = filter.filterIncomingSubscriptions(subscriptions, (1..9).map { "allow_$it" })
+        assertThat(result).isEqualTo(subscriptions)
+    }
+
+    @Test
+    fun `not count a new topic that the same request unsubscribes from`() {
+        val subscriptions = listOf(
+            PubsubSubscription("allow_11", true),
+            PubsubSubscription("allow_11", false),
+        )
+        val result = filter.filterIncomingSubscriptions(subscriptions, (1..10).map { "allow_$it" })
+        assertThat(result).isEqualTo(subscriptions)
+    }
+
     class AllowPrefixedTopicSubscriptionFilter : TopicSubscriptionFilter {
         override fun canSubscribe(topic: Topic): Boolean = topic.startsWith("allow")
     }
