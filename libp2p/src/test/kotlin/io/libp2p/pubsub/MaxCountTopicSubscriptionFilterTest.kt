@@ -141,6 +141,21 @@ internal class MaxCountTopicSubscriptionFilterTest {
     }
 
     @Test
+    fun `allow requests without subscriptions`() {
+        val result = filter.filterIncomingSubscriptions(listOf(), (1..10).map { "allow_$it" })
+        assertThat(result).isEmpty()
+    }
+
+    @Test
+    fun `allow requests whose subscriptions are all filtered out`() {
+        val result = filter.filterIncomingSubscriptions(
+            listOf(PubsubSubscription("nope_1", true), PubsubSubscription("nope_2", true)),
+            (1..10).map { "allow_$it" }
+        )
+        assertThat(result).isEmpty()
+    }
+
+    @Test
     fun `reject requests that resubscribe to make room for new topics`() {
         val current = (1..10).map { "allow_$it" }
         assertThrows<InvalidMessageException> {

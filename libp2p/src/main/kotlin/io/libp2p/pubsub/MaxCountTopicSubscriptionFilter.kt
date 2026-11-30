@@ -17,6 +17,8 @@ class MaxCountTopicSubscriptionFilter(
         }
         val filteredSubscriptions =
             delegateFilter.filterIncomingSubscriptions(subscriptions, currentlySubscribedTopics)
+        // The router calls this for every inbound RPC and most carry no subscriptions.
+        if (filteredSubscriptions.isEmpty()) return filteredSubscriptions
 
         // Subscriptions are applied in order, so only the last entry for a topic decides
         // whether the peer ends up subscribed to it.
