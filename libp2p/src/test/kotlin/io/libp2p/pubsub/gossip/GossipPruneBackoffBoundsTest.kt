@@ -261,6 +261,57 @@ class GossipPruneBackoffBoundsTest : GossipTestsBase() {
     }
 
     @Test
+    fun `entries left behind by departed peers are given up without waiting for a heartbeat`() {
+        // The heartbeat only starts once a peer activates an outbound stream, so the bound cannot
+        // depend on it: a peer can open an inbound stream and write backoffs before that happens.
+        val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
+        test.connectAll()
+
+        test.floodJoinedTopics()
+        (1..FLOOD_PEER_COUNT).forEach { test.connections[it].disconnect() }
+        val sizeAfterFlood = test.gossipRouter.backOffs().size
+        assertTrue(sizeAfterFlood > MaxBackoffEntries, "the flood has to put the map over the bound")
+
+        // one more peer's worth of PRUNEs, with no heartbeat in between
+        val ctrl = Rpc.ControlMessage.newBuilder()
+        (0 until FLOOD_TOPIC_COUNT).forEach { ctrl.addPrune(prune("flood-topic-$it", 600)) }
+        test.mockRouters[0].sendToSingle(Rpc.RPC.newBuilder().setControl(ctrl).build())
+        test.fuzz.timeController.addTime(10.millis)
+
+        assertTrue(
+            test.gossipRouter.backOffs().size <= MaxBackoffEntries + MaxBackoffTrimWrites,
+            "writing past the bound trims what the departed peers left behind"
+        )
+    }
+
+    @Test
+    fun `backoffs for topics we have left are given up before ones for topics we hold`() {
+        val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
+        test.connectAll()
+        val honest = test.routers[0]
+
+        // the peers stay connected throughout, so only the topic rotation makes entries disposable
+        test.floodJoinedTopics()
+        test.mockRouters[0].sendToSingle(pruneRpc(prune("honest-topic", 600)))
+        test.fuzz.timeController.addTime(10.millis)
+        assertTrue(test.gossipRouter.backOffs().size > MaxBackoffEntries)
+
+        test.gossipRouter.unsubscribe(
+            *(0 until FLOOD_TOPIC_COUNT).map { "flood-topic-$it" }.toTypedArray()
+        )
+        test.fuzz.timeController.addTime(5.seconds)
+
+        assertTrue(
+            test.gossipRouter.backOffs().size <= MaxBackoffEntries,
+            "topics we no longer hold are history, and history is what the bound applies to"
+        )
+        assertTrue(
+            test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"),
+            "the topic we did keep is not touched"
+        )
+    }
+
+    @Test
     fun `a backoff is still recorded once peers have filled the map`() {
         val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
         test.connectAll()

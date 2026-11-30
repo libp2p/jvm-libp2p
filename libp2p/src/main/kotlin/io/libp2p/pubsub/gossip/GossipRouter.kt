@@ -51,6 +51,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 const val MaxBackoffEntries = 10 * 1024
+const val MaxBackoffTrimWrites = 32
 const val MaxIAskedEntries = 256
 const val MaxPeerIHaveEntries = 256
 const val MaxIWantRequestsEntries = 10 * 1024
@@ -122,6 +123,7 @@ open class GossipRouter(
     // Insertion ordered and trimmed by trimBackOffs on every heartbeat rather than by capacity
     // eviction on insert: see there for what bounds it.
     private val backoffExpireTimes = linkedMapOf<Pair<PeerId, Topic>, Long>()
+    private var backOffWritesSinceTrim = 0
     private val iAsked = createLRUMap<PeerHandler, AtomicInteger>(MaxIAskedEntries)
     private val peerIHave = createLRUMap<PeerHandler, AtomicInteger>(MaxPeerIHaveEntries)
     private val iWantRequests = createLRUMap<Pair<PeerHandler, MessageId>, Long>(MaxIWantRequestsEntries)
@@ -146,6 +148,9 @@ open class GossipRouter(
     private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long) {
         val key = peer.peerId to topic
         val expireTime = currentTimeSupplier() + delay
+        if (key !in backoffExpireTimes) {
+            trimBackOffsIfOverBound()
+        }
         // A backoff is only ever extended. Otherwise a peer could answer the PRUNE we sent it with
         // a shorter one of its own and talk us into re-GRAFTing before its window is up, which its
         // scorer would charge us for. go-libp2p-pubsub, rust-libp2p and nim-libp2p all take the
@@ -173,18 +178,20 @@ open class GossipRouter(
     }
 
     /**
-     * Keeps [backoffExpireTimes] to the backoffs that still say something about a peer we could
-     * GRAFT.
-     *
-     * Every write is keyed by a peer connected at the time and a topic we had joined at the time,
-     * so what a peer can add while it is connected is bounded by the topics we joined. What is not
-     * bounded that way is what it leaves behind: backoff deliberately outlives a disconnect, so
-     * that a peer cannot clear its own by reconnecting, and a peer cycling through identities would
-     * otherwise grow this map without limit. So entries belonging to peers that have gone are the
-     * ones [MaxBackoffEntries] applies to, and the ones given up first. A backoff we are still
-     * enforcing against a peer we are connected to is never dropped to make room.
+     * A backoff only ever says something about a peer we are connected to and a topic we hold,
+     * because that is the only pair we would GRAFT. Those are bounded by the connection limit and
+     * by the topics we joined, both ours to decide. Anything else in [backoffExpireTimes] is kept
+     * on the chance that it becomes relevant again - backoff deliberately outlives a disconnect, so
+     * that a peer cannot clear its own by reconnecting, and it outlives an unsubscribe, so that
+     * re-joining a topic does not re-GRAFT peers we are still in backoff with. That part is what a
+     * peer cycling through identities can grow, so that is the part [MaxBackoffEntries] bounds and
+     * the part given up first.
      */
+    private fun isSpentBackOff(key: Pair<PeerId, Topic>) =
+        key.first !in peerIdToPeerHandlerMap || key.second !in mesh
+
     private fun trimBackOffs() {
+        backOffWritesSinceTrim = 0
         // An entry matters until isBackOffWithSlack stops consulting it, which is backoffSlack
         // after it expires. Keeping them beyond that just holds peers and topics we are done with.
         val staleBackOffTime = currentTimeSupplier() - params.backoffSlack.toMillis()
@@ -192,11 +199,23 @@ open class GossipRouter(
 
         var excess = backoffExpireTimes.size - MaxBackoffEntries
         if (excess <= 0) return
-        val connectedPeerIds = peers.mapTo(mutableSetOf()) { it.peerId }
         backoffExpireTimes.entries.removeIf { (key, _) ->
-            (excess > 0 && key.first !in connectedPeerIds)
-                .whenTrue { excess-- }
+            (excess > 0 && isSpentBackOff(key)).whenTrue { excess-- }
         }
+    }
+
+    /**
+     * [trimBackOffs] also runs from the write path once the map is over [MaxBackoffEntries], so
+     * that the bound does not depend on the heartbeat having started: that happens on the first
+     * outbound stream, and a peer can open an inbound one and write backoffs before then. The
+     * counter keeps it to one pass per [MaxBackoffTrimWrites] writes, so a map that is over the
+     * bound with nothing to give up does not rescan itself on every write. Between the heartbeats
+     * the map can therefore sit that many entries above [MaxBackoffEntries].
+     */
+    private fun trimBackOffsIfOverBound() {
+        if (backoffExpireTimes.size < MaxBackoffEntries) return
+        if (backOffWritesSinceTrim++ < MaxBackoffTrimWrites) return
+        trimBackOffs()
     }
 
     // Strict check, used for GRAFTs we receive.
