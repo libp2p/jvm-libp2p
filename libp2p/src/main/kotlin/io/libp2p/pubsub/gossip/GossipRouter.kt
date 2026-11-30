@@ -148,9 +148,7 @@ open class GossipRouter(
     private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long) {
         val key = peer.peerId to topic
         val expireTime = currentTimeSupplier() + delay
-        if (key !in backoffExpireTimes) {
-            trimBackOffsIfOverBound()
-        }
+        trimBackOffsIfOverBound()
         // A backoff is only ever extended. Otherwise a peer could answer the PRUNE we sent it with
         // a shorter one of its own and talk us into re-GRAFTing before its window is up, which its
         // scorer would charge us for. go-libp2p-pubsub, rust-libp2p and nim-libp2p all take the
@@ -210,11 +208,13 @@ open class GossipRouter(
      * outbound stream, and a peer can open an inbound one and write backoffs before then. The
      * counter keeps it to one pass per [MaxBackoffTrimWrites] writes, so a map that is over the
      * bound with nothing to give up does not rescan itself on every write. Between the heartbeats
-     * the map can therefore sit that many entries above [MaxBackoffEntries].
+     * the map can therefore sit that many entries above [MaxBackoffEntries]. Every write counts
+     * towards it, not just the ones that add a key: refreshing entries that are already there is
+     * how a peer would otherwise hold the map at whatever size it had reached.
      */
     private fun trimBackOffsIfOverBound() {
         if (backoffExpireTimes.size < MaxBackoffEntries) return
-        if (backOffWritesSinceTrim++ < MaxBackoffTrimWrites) return
+        if (++backOffWritesSinceTrim < MaxBackoffTrimWrites) return
         trimBackOffs()
     }
 

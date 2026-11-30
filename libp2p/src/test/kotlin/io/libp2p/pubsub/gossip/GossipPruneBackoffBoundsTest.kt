@@ -285,6 +285,28 @@ class GossipPruneBackoffBoundsTest : GossipTestsBase() {
     }
 
     @Test
+    fun `refreshing entries that are already there does not hold the map at its high water mark`() {
+        val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
+        test.connectAll()
+
+        test.floodJoinedTopics()
+        // all but one of them leave, so most of the map is now entries nobody needs
+        (2..FLOOD_PEER_COUNT).forEach { test.connections[it].disconnect() }
+        assertTrue(test.gossipRouter.backOffs().size > MaxBackoffEntries)
+
+        // the one still connected re-PRUNEs the topics it already has entries for, adding no keys
+        val ctrl = Rpc.ControlMessage.newBuilder()
+        (0 until FLOOD_TOPIC_COUNT).forEach { ctrl.addPrune(prune("flood-topic-$it", 3000)) }
+        test.mockRouters[1].sendToSingle(Rpc.RPC.newBuilder().setControl(ctrl).build())
+        test.fuzz.timeController.addTime(10.millis)
+
+        assertTrue(
+            test.gossipRouter.backOffs().size <= MaxBackoffEntries + MaxBackoffTrimWrites,
+            "updates count towards the trim too, or the map stays at whatever size it reached"
+        )
+    }
+
+    @Test
     fun `backoffs for topics we have left are given up before ones for topics we hold`() {
         val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
         test.connectAll()
