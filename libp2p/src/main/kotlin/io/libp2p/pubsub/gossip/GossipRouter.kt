@@ -118,9 +118,11 @@ open class GossipRouter(
 
     private val lastPublished = linkedMapOf<Topic, Long>()
     private var heartbeatsCount = 0
+
     // Backoff deliberately outlives a disconnect, so a peer cannot clear its own by reconnecting.
     // clearExpiredBackOffs drains it on every heartbeat; the capacity bound is the backstop for
-    // peers that churn through identities faster than their backoffs expire.
+    // peers that churn through identities faster than their backoffs expire. Only backoffs we
+    // decide on ourselves may evict from it, see setBackOff.
     private val backoffExpireTimes = createLRUMap<Pair<PeerId, Topic>, Long>(MaxBackoffEntries)
     private val iAsked = createLRUMap<PeerHandler, AtomicInteger>(MaxIAskedEntries)
     private val peerIHave = createLRUMap<PeerHandler, AtomicInteger>(MaxPeerIHaveEntries)
@@ -143,14 +145,22 @@ open class GossipRouter(
     val gossipExtensionsState = GossipExtensionsState(gossipExtensionsConfig)
 
     private fun setBackOff(peer: PeerHandler, topic: Topic) = setBackOff(peer, topic, params.pruneBackoff.toMillis())
-    private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long) {
+    private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long, requestedByPeer: Boolean = false) {
         val key = peer.peerId to topic
         val expireTime = currentTimeSupplier() + delay
+        val currentExpireTime = backoffExpireTimes[key]
+        if (currentExpireTime == null && requestedByPeer && backoffExpireTimes.size >= MaxBackoffEntries) {
+            // The map is capacity bounded and evicts in insertion order, so a new entry costs an
+            // old one. A backoff a peer asked us for is not worth a backoff we are already serving
+            // for someone else: peers cycling through identities would otherwise clear the table.
+            // Refusing only blocks entries that would have to be added, never an update to one we
+            // already hold, and the heartbeat frees the slots again as the backoffs expire.
+            return
+        }
         // A backoff is only ever extended. Otherwise a peer could answer the PRUNE we sent it with
         // a shorter one of its own and talk us into re-GRAFTing before its window is up, which its
         // scorer would charge us for. go-libp2p-pubsub, rust-libp2p and nim-libp2p all take the
         // later of the two instants here.
-        val currentExpireTime = backoffExpireTimes[key]
         if (currentExpireTime == null || currentExpireTime < expireTime) {
             backoffExpireTimes[key] = expireTime
         }
@@ -419,9 +429,9 @@ open class GossipRouter(
         }
         if (this.protocol.supportsBackoffAndPX()) {
             if (msg.hasBackoff()) {
-                setBackOff(peer, topic, acceptedBackoffMillis(msg.backoff))
+                setBackOff(peer, topic, acceptedBackoffMillis(msg.backoff), requestedByPeer = true)
             } else {
-                setBackOff(peer, topic)
+                setBackOff(peer, topic, params.pruneBackoff.toMillis(), requestedByPeer = true)
             }
             if (score.score(peer.peerId) >= scoreParams.acceptPXThreshold) {
                 processPrunePeers(msg.peersList)

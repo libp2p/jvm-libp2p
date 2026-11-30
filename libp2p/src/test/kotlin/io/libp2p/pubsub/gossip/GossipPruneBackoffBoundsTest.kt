@@ -192,6 +192,55 @@ class GossipPruneBackoffBoundsTest : GossipTestsBase() {
     }
 
     @Test
+    fun `PRUNEs for joined topics from many identities cannot evict an honest peer's backoff`() {
+        // The topic guard alone does not close this: the flooded topics are ones we really have
+        // joined, so each (peer, topic) pair is a legitimate key. What stops it is that a backoff a
+        // peer asks for is never allowed to push an existing one out of the capacity-bounded map.
+        val floodPeerCount = 11
+        val floodTopicCount = 1000
+        assertTrue(
+            floodPeerCount * floodTopicCount > MaxBackoffEntries,
+            "the flood has to be big enough to fill the map"
+        )
+
+        val test = ManyRoutersTest(mockRouterCount = floodPeerCount + 1)
+        test.connectAll()
+        val honest = test.routers[0]
+
+        val floodTopics = (0 until floodTopicCount).map { "flood-topic-$it" }
+        test.gossipRouter.subscribe(*(floodTopics + "honest-topic").toTypedArray())
+        test.mockRouters[0].subscribe("honest-topic")
+        test.fuzz.timeController.addTime(2.seconds)
+
+        // the honest peer PRUNEs us first, so its entry is the oldest one in the map
+        test.mockRouters[0].sendToSingle(pruneRpc(prune("honest-topic", 600)))
+        test.fuzz.timeController.addTime(10.millis)
+        assertTrue(test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"))
+        test.mockRouters[0].inboundMessages.clear()
+
+        // every other peer PRUNEs us on every topic we hold, with the longest backoff we accept
+        val floodBackoff = test.params.maxAcceptedPruneBackoff.seconds
+        (1..floodPeerCount).forEach { router ->
+            val ctrl = Rpc.ControlMessage.newBuilder()
+            floodTopics.forEach { ctrl.addPrune(prune(it, floodBackoff)) }
+            test.mockRouters[router].sendToSingle(Rpc.RPC.newBuilder().setControl(ctrl).build())
+            test.fuzz.timeController.addTime(10.millis)
+        }
+
+        assertTrue(
+            test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"),
+            "an honest backoff must survive peers filling the map on topics we did join"
+        )
+        test.fuzz.timeController.addTime(5.seconds)
+        assertEquals(
+            0,
+            test.mockRouters[0].inboundMessages
+                .count { it.hasControl() && it.control.graftList.any { g -> g.topicID == "honest-topic" } },
+            "and it must still keep the heartbeat from GRAFTing that peer"
+        )
+    }
+
+    @Test
     fun `a flood of unknown-topic PRUNEs cannot evict an honest peer's backoff`() {
         val test = ManyRoutersTest(mockRouterCount = 2)
         test.connectAll()
