@@ -20,6 +20,12 @@ import java.time.Duration
  */
 class GossipPruneBackoffBoundsTest : GossipTestsBase() {
 
+    companion object {
+        // enough (peer, topic) pairs between them to put the map over MaxBackoffEntries
+        private const val FLOOD_PEER_COUNT = 11
+        private const val FLOOD_TOPIC_COUNT = 1000
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun GossipRouter.backOffs(): Map<Pair<PeerId, Topic>, Long> =
         GossipRouter::class.java.getDeclaredField("backoffExpireTimes")
@@ -191,52 +197,92 @@ class GossipPruneBackoffBoundsTest : GossipTestsBase() {
         )
     }
 
-    @Test
-    fun `PRUNEs for joined topics from many identities cannot evict an honest peer's backoff`() {
-        // The topic guard alone does not close this: the flooded topics are ones we really have
-        // joined, so each (peer, topic) pair is a legitimate key. What stops it is that a backoff a
-        // peer asks for is never allowed to push an existing one out of the capacity-bounded map.
-        val floodPeerCount = 11
-        val floodTopicCount = 1000
-        assertTrue(
-            floodPeerCount * floodTopicCount > MaxBackoffEntries,
-            "the flood has to be big enough to fill the map"
-        )
+    /**
+     * Subscribes the router to [FLOOD_TOPIC_COUNT] topics plus `honest-topic`, then has mock
+     * routers 1..[FLOOD_PEER_COUNT] PRUNE every one of those topics with the longest backoff we
+     * accept. That is more than [MaxBackoffEntries] entries, on topics we really have joined, so
+     * the unknown-topic guard does not touch it.
+     */
+    private fun ManyRoutersTest.floodJoinedTopics() {
+        val floodTopics = (0 until FLOOD_TOPIC_COUNT).map { "flood-topic-$it" }
+        gossipRouter.subscribe(*(floodTopics + "honest-topic").toTypedArray())
+        mockRouters[0].subscribe("honest-topic")
+        fuzz.timeController.addTime(2.seconds)
 
-        val test = ManyRoutersTest(mockRouterCount = floodPeerCount + 1)
+        val floodBackoff = params.maxAcceptedPruneBackoff.seconds
+        (1..FLOOD_PEER_COUNT).forEach { router ->
+            val ctrl = Rpc.ControlMessage.newBuilder()
+            floodTopics.forEach { ctrl.addPrune(prune(it, floodBackoff)) }
+            mockRouters[router].sendToSingle(Rpc.RPC.newBuilder().setControl(ctrl).build())
+            fuzz.timeController.addTime(10.millis)
+        }
+    }
+
+    @Test
+    fun `peers filling the map on joined topics cannot evict a connected peer's backoff`() {
+        val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
         test.connectAll()
         val honest = test.routers[0]
 
-        val floodTopics = (0 until floodTopicCount).map { "flood-topic-$it" }
-        test.gossipRouter.subscribe(*(floodTopics + "honest-topic").toTypedArray())
+        // the honest peer PRUNEs us first, so its entry is the oldest one in the map
+        test.gossipRouter.subscribe("honest-topic")
         test.mockRouters[0].subscribe("honest-topic")
         test.fuzz.timeController.addTime(2.seconds)
-
-        // the honest peer PRUNEs us first, so its entry is the oldest one in the map
         test.mockRouters[0].sendToSingle(pruneRpc(prune("honest-topic", 600)))
         test.fuzz.timeController.addTime(10.millis)
         assertTrue(test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"))
+
+        test.floodJoinedTopics()
         test.mockRouters[0].inboundMessages.clear()
 
-        // every other peer PRUNEs us on every topic we hold, with the longest backoff we accept
-        val floodBackoff = test.params.maxAcceptedPruneBackoff.seconds
-        (1..floodPeerCount).forEach { router ->
-            val ctrl = Rpc.ControlMessage.newBuilder()
-            floodTopics.forEach { ctrl.addPrune(prune(it, floodBackoff)) }
-            test.mockRouters[router].sendToSingle(Rpc.RPC.newBuilder().setControl(ctrl).build())
-            test.fuzz.timeController.addTime(10.millis)
-        }
+        // then they all drop the connection, which is what makes their entries disposable
+        (1..FLOOD_PEER_COUNT).forEach { test.connections[it].disconnect() }
+        assertTrue(
+            test.gossipRouter.backOffs().size > MaxBackoffEntries,
+            "the flood has to put the map over capacity for the trim to have anything to do"
+        )
+
+        test.fuzz.timeController.addTime(5.seconds)
+
+        assertTrue(
+            test.gossipRouter.backOffs().size <= MaxBackoffEntries,
+            "the heartbeat gives up entries left behind by peers that are gone"
+        )
+        assertTrue(
+            test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"),
+            "but never one we are still enforcing against a peer we are connected to"
+        )
+        assertEquals(
+            0,
+            test.mockRouters[0].inboundMessages
+                .count { it.hasControl() && it.control.graftList.any { g -> g.topicID == "honest-topic" } },
+            "so the heartbeat still will not GRAFT that peer"
+        )
+    }
+
+    @Test
+    fun `a backoff is still recorded once peers have filled the map`() {
+        val test = ManyRoutersTest(mockRouterCount = FLOOD_PEER_COUNT + 1)
+        test.connectAll()
+        val honest = test.routers[0]
+
+        // flood first this time: a full map must not mean we stop honouring new backoffs
+        test.floodJoinedTopics()
+        test.mockRouters[0].inboundMessages.clear()
+
+        test.mockRouters[0].sendToSingle(pruneRpc(prune("honest-topic", 600)))
+        test.fuzz.timeController.addTime(10.millis)
 
         assertTrue(
             test.gossipRouter.backOffs().containsKey(honest.peerId to "honest-topic"),
-            "an honest backoff must survive peers filling the map on topics we did join"
+            "an honest PRUNE arriving after the flood is still recorded"
         )
         test.fuzz.timeController.addTime(5.seconds)
         assertEquals(
             0,
             test.mockRouters[0].inboundMessages
                 .count { it.hasControl() && it.control.graftList.any { g -> g.topicID == "honest-topic" } },
-            "and it must still keep the heartbeat from GRAFTing that peer"
+            "and is honoured: no GRAFT inside the backoff window"
         )
     }
 

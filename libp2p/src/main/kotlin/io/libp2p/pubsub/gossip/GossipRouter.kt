@@ -119,11 +119,9 @@ open class GossipRouter(
     private val lastPublished = linkedMapOf<Topic, Long>()
     private var heartbeatsCount = 0
 
-    // Backoff deliberately outlives a disconnect, so a peer cannot clear its own by reconnecting.
-    // clearExpiredBackOffs drains it on every heartbeat; the capacity bound is the backstop for
-    // peers that churn through identities faster than their backoffs expire. Only backoffs we
-    // decide on ourselves may evict from it, see setBackOff.
-    private val backoffExpireTimes = createLRUMap<Pair<PeerId, Topic>, Long>(MaxBackoffEntries)
+    // Insertion ordered and trimmed by trimBackOffs on every heartbeat rather than by capacity
+    // eviction on insert: see there for what bounds it.
+    private val backoffExpireTimes = linkedMapOf<Pair<PeerId, Topic>, Long>()
     private val iAsked = createLRUMap<PeerHandler, AtomicInteger>(MaxIAskedEntries)
     private val peerIHave = createLRUMap<PeerHandler, AtomicInteger>(MaxPeerIHaveEntries)
     private val iWantRequests = createLRUMap<Pair<PeerHandler, MessageId>, Long>(MaxIWantRequestsEntries)
@@ -145,22 +143,14 @@ open class GossipRouter(
     val gossipExtensionsState = GossipExtensionsState(gossipExtensionsConfig)
 
     private fun setBackOff(peer: PeerHandler, topic: Topic) = setBackOff(peer, topic, params.pruneBackoff.toMillis())
-    private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long, requestedByPeer: Boolean = false) {
+    private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long) {
         val key = peer.peerId to topic
         val expireTime = currentTimeSupplier() + delay
-        val currentExpireTime = backoffExpireTimes[key]
-        if (currentExpireTime == null && requestedByPeer && backoffExpireTimes.size >= MaxBackoffEntries) {
-            // The map is capacity bounded and evicts in insertion order, so a new entry costs an
-            // old one. A backoff a peer asked us for is not worth a backoff we are already serving
-            // for someone else: peers cycling through identities would otherwise clear the table.
-            // Refusing only blocks entries that would have to be added, never an update to one we
-            // already hold, and the heartbeat frees the slots again as the backoffs expire.
-            return
-        }
         // A backoff is only ever extended. Otherwise a peer could answer the PRUNE we sent it with
         // a shorter one of its own and talk us into re-GRAFTing before its window is up, which its
         // scorer would charge us for. go-libp2p-pubsub, rust-libp2p and nim-libp2p all take the
         // later of the two instants here.
+        val currentExpireTime = backoffExpireTimes[key]
         if (currentExpireTime == null || currentExpireTime < expireTime) {
             backoffExpireTimes[key] = expireTime
         }
@@ -182,11 +172,31 @@ open class GossipRouter(
         }
     }
 
-    private fun clearExpiredBackOffs() {
+    /**
+     * Keeps [backoffExpireTimes] to the backoffs that still say something about a peer we could
+     * GRAFT.
+     *
+     * Every write is keyed by a peer connected at the time and a topic we had joined at the time,
+     * so what a peer can add while it is connected is bounded by the topics we joined. What is not
+     * bounded that way is what it leaves behind: backoff deliberately outlives a disconnect, so
+     * that a peer cannot clear its own by reconnecting, and a peer cycling through identities would
+     * otherwise grow this map without limit. So entries belonging to peers that have gone are the
+     * ones [MaxBackoffEntries] applies to, and the ones given up first. A backoff we are still
+     * enforcing against a peer we are connected to is never dropped to make room.
+     */
+    private fun trimBackOffs() {
         // An entry matters until isBackOffWithSlack stops consulting it, which is backoffSlack
         // after it expires. Keeping them beyond that just holds peers and topics we are done with.
         val staleBackOffTime = currentTimeSupplier() - params.backoffSlack.toMillis()
         backoffExpireTimes.entries.removeIf { (_, expireTime) -> expireTime <= staleBackOffTime }
+
+        var excess = backoffExpireTimes.size - MaxBackoffEntries
+        if (excess <= 0) return
+        val connectedPeerIds = peers.mapTo(mutableSetOf()) { it.peerId }
+        backoffExpireTimes.entries.removeIf { (key, _) ->
+            (excess > 0 && key.first !in connectedPeerIds)
+                .whenTrue { excess-- }
+        }
     }
 
     // Strict check, used for GRAFTs we receive.
@@ -429,9 +439,9 @@ open class GossipRouter(
         }
         if (this.protocol.supportsBackoffAndPX()) {
             if (msg.hasBackoff()) {
-                setBackOff(peer, topic, acceptedBackoffMillis(msg.backoff), requestedByPeer = true)
+                setBackOff(peer, topic, acceptedBackoffMillis(msg.backoff))
             } else {
-                setBackOff(peer, topic, params.pruneBackoff.toMillis(), requestedByPeer = true)
+                setBackOff(peer, topic)
             }
             if (score.score(peer.peerId) >= scoreParams.acceptPXThreshold) {
                 processPrunePeers(msg.peersList)
@@ -750,7 +760,7 @@ open class GossipRouter(
         iAsked.clear()
         peerIHave.clear()
         trackSlowPeers()
-        clearExpiredBackOffs()
+        trimBackOffs()
 
         val staleIWantTime = this.currentTimeSupplier() - params.iWantFollowupTime.toMillis()
         iWantRequests.entries.removeIf { (key, time) ->
