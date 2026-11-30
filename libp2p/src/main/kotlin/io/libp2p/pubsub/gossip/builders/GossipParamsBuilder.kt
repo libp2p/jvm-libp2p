@@ -42,6 +42,8 @@ class GossipParamsBuilder {
 
     private var backoffSlack: Duration? = null
 
+    private var maxAcceptedPruneBackoff: Duration? = null
+
     private var gossipFactor: Double? = null
 
     private var opportunisticGraftPeers: Int? = null
@@ -117,6 +119,7 @@ class GossipParamsBuilder {
         this.maxIDontWantMessageIdsPerRpc = source.maxIDontWantMessageIdsPerRpc
         this.maxSubscriptionsPerRpc = source.maxSubscriptionsPerRpc
         this.maxTotalFields = source.maxTotalFields
+        this.maxAcceptedPruneBackoff = source.maxAcceptedPruneBackoff
     }
 
     fun D(value: Int): GossipParamsBuilder = apply { D = value }
@@ -150,6 +153,9 @@ class GossipParamsBuilder {
     fun pruneBackoff(value: Duration): GossipParamsBuilder = apply { pruneBackoff = value }
 
     fun backoffSlack(value: Duration): GossipParamsBuilder = apply { backoffSlack = value }
+
+    fun maxAcceptedPruneBackoff(value: Duration): GossipParamsBuilder =
+        apply { maxAcceptedPruneBackoff = value }
 
     fun gossipFactor(value: Double): GossipParamsBuilder = apply { gossipFactor = value }
 
@@ -242,7 +248,8 @@ class GossipParamsBuilder {
             maxSubscriptionsPerRpc = maxSubscriptionsPerRpc!!,
             maxTotalFields = maxTotalFields,
             // defaults to one heartbeat, resolved here so a custom heartbeatInterval is honoured
-            backoffSlack = backoffSlack ?: heartbeatInterval!!
+            backoffSlack = backoffSlack ?: heartbeatInterval!!,
+            maxAcceptedPruneBackoff = maxAcceptedPruneBackoff!!
         )
     }
 
@@ -288,5 +295,6 @@ class GossipParamsBuilder {
         check(maxControlMessageSize != null, { "maxControlMessageSize must not be null" })
         check(maxIDontWantMessageIdsPerRpc != null, { "maxIDontWantMessageIdsPerRpc must not be null" })
         check(maxSubscriptionsPerRpc != null, { "maxSubscriptionsPerRpc must not be null" })
+        check(maxAcceptedPruneBackoff != null, { "maxAcceptedPruneBackoff must not be null" })
     }
 }

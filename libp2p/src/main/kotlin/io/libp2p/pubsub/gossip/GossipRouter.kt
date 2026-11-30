@@ -118,6 +118,9 @@ open class GossipRouter(
 
     private val lastPublished = linkedMapOf<Topic, Long>()
     private var heartbeatsCount = 0
+    // Backoff deliberately outlives a disconnect, so a peer cannot clear its own by reconnecting.
+    // clearExpiredBackOffs drains it on every heartbeat; the capacity bound is the backstop for
+    // peers that churn through identities faster than their backoffs expire.
     private val backoffExpireTimes = createLRUMap<Pair<PeerId, Topic>, Long>(MaxBackoffEntries)
     private val iAsked = createLRUMap<PeerHandler, AtomicInteger>(MaxIAskedEntries)
     private val peerIHave = createLRUMap<PeerHandler, AtomicInteger>(MaxPeerIHaveEntries)
@@ -141,7 +144,39 @@ open class GossipRouter(
 
     private fun setBackOff(peer: PeerHandler, topic: Topic) = setBackOff(peer, topic, params.pruneBackoff.toMillis())
     private fun setBackOff(peer: PeerHandler, topic: Topic, delay: Long) {
-        backoffExpireTimes[peer.peerId to topic] = currentTimeSupplier() + delay
+        val key = peer.peerId to topic
+        val expireTime = currentTimeSupplier() + delay
+        // A backoff is only ever extended. Otherwise a peer could answer the PRUNE we sent it with
+        // a shorter one of its own and talk us into re-GRAFTing before its window is up, which its
+        // scorer would charge us for. go-libp2p-pubsub, rust-libp2p and nim-libp2p all take the
+        // later of the two instants here.
+        val currentExpireTime = backoffExpireTimes[key]
+        if (currentExpireTime == null || currentExpireTime < expireTime) {
+            backoffExpireTimes[key] = expireTime
+        }
+    }
+
+    /**
+     * Converts the backoff seconds of an inbound PRUNE to the delay we actually apply, capped at
+     * [GossipParams.maxAcceptedPruneBackoff]. The wire type is uint64, so a value above 2^63 reaches
+     * us as a negative Long: that is a peer asking for an enormous backoff, not a negative one, and
+     * it is capped like any other oversized value. Without the cap the conversion itself can
+     * overflow, and so can the expiry time we derive from it.
+     */
+    private fun acceptedBackoffMillis(backoffSeconds: Long): Long {
+        val maxMillis = params.maxAcceptedPruneBackoff.toMillis()
+        return if (backoffSeconds < 0 || backoffSeconds > maxMillis / 1000) {
+            maxMillis
+        } else {
+            backoffSeconds.seconds.toMillis()
+        }
+    }
+
+    private fun clearExpiredBackOffs() {
+        // An entry matters until isBackOffWithSlack stops consulting it, which is backoffSlack
+        // after it expires. Keeping them beyond that just holds peers and topics we are done with.
+        val staleBackOffTime = currentTimeSupplier() - params.backoffSlack.toMillis()
+        backoffExpireTimes.entries.removeIf { (_, expireTime) -> expireTime <= staleBackOffTime }
     }
 
     // Strict check, used for GRAFTs we receive.
@@ -375,12 +410,16 @@ open class GossipRouter(
 
     private fun handlePrune(msg: Rpc.ControlPrune, peer: PeerHandler) {
         val topic = msg.topicID
-        mesh[topic]?.remove(peer)?.also {
+        // we ignore PRUNE for unknown topics, as handleGraft and handleIHave do. We only ever GRAFT
+        // on topics we have joined, so a backoff for any other topic is state we would never read,
+        // written by whoever asks. go-libp2p-pubsub, rust-libp2p and nim-libp2p all skip it too.
+        val meshPeers = mesh[topic] ?: return
+        if (meshPeers.remove(peer)) {
             notifyPruned(peer, topic)
         }
         if (this.protocol.supportsBackoffAndPX()) {
             if (msg.hasBackoff()) {
-                setBackOff(peer, topic, msg.backoff.seconds.toMillis())
+                setBackOff(peer, topic, acceptedBackoffMillis(msg.backoff))
             } else {
                 setBackOff(peer, topic)
             }
@@ -701,6 +740,7 @@ open class GossipRouter(
         iAsked.clear()
         peerIHave.clear()
         trackSlowPeers()
+        clearExpiredBackOffs()
 
         val staleIWantTime = this.currentTimeSupplier() - params.iWantFollowupTime.toMillis()
         iWantRequests.entries.removeIf { (key, time) ->
