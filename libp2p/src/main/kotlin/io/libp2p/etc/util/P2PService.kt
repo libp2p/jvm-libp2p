@@ -5,6 +5,7 @@ import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.types.submitAsync
 import io.libp2p.etc.types.toVoidCompletableFuture
+import io.netty.channel.ChannelFuture
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
@@ -64,8 +65,16 @@ abstract class P2PService(
         var closed = false
         var aborted = false // indicates that stream was closed on init and [peerHandler] may not be initialized
         private var peerHandler: PeerHandler? = null
+        private var channelCloseFuture: ChannelFuture? = null
 
-        override fun handlerAdded(ctx: ChannelHandlerContext?) {
+        /**
+         * Whether the underlying channel is closed already. Unlike [closed] this is true as soon as
+         * the channel closes, before the channel unregistration reaches the event thread
+         */
+        val isChannelClosed get() = channelCloseFuture?.isDone == true
+
+        override fun handlerAdded(ctx: ChannelHandlerContext) {
+            channelCloseFuture = ctx.channel().closeFuture()
             runOnEventThread {
                 streamAdded(this)
             }

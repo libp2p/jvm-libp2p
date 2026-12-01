@@ -25,7 +25,11 @@ class Gossip @JvmOverloads constructor(
     private val logger = LoggerFactory.getLogger(Gossip::class.java)
 
     private val outboundStreams = SingleOutboundStreamPerPeer { conn ->
-        conn.muxerSession().createStream(listOf(this)).stream
+        conn.muxerSession().createStream(listOf(this)).controller
+    }
+
+    init {
+        router.peerDroppedHandler = outboundStreams::reopenStream
     }
 
     fun updateTopicScoreParams(scoreParams: Map<String, GossipTopicScoreParams>) {

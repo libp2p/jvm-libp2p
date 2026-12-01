@@ -115,6 +115,12 @@ open class GossipRouter(
     val mesh: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val eventBroadcaster = GossipRouterEventBroadcaster()
 
+    /**
+     * Invoked on the event thread once a peer has been dropped, after both of its streams have been
+     * asked to close
+     */
+    internal var peerDroppedHandler: (PeerId) -> Unit = {}
+
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
 
     private val lastPublished = linkedMapOf<Topic, Long>()
@@ -241,6 +247,8 @@ open class GossipRouter(
     private fun isConnected(peerId: PeerId) = peers.any { it.peerId == peerId }
 
     override fun onPeerDisconnected(peer: PeerHandler) {
+        // ahead of the listeners, so that one throwing doesn't leave us without an outbound stream
+        peerDroppedHandler(peer.peerId)
         eventBroadcaster.notifyDisconnected(peer.peerId)
         super.onPeerDisconnected(peer)
     }

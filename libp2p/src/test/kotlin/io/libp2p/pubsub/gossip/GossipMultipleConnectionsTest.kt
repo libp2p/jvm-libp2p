@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
@@ -35,15 +36,15 @@ class GossipMultipleConnectionsTest {
     private val gossip1 = Gossip(router1)
     private val gossip2 = Gossip(router2)
 
-    private val host1 = newHost(40011, gossip1)
-    private val host2 = newHost(40012, gossip2)
+    private val host1 = newHost(gossip1)
+    private val host2 = newHost(gossip2)
 
-    private val host2Address get() = Multiaddr.fromString("/ip4/127.0.0.1/tcp/40012/p2p/${host2.peerId}")
+    private val host2Address: Multiaddr get() = host2.listenAddresses().single()
 
-    private fun newHost(port: Int, gossip: Gossip): Host = host {
+    private fun newHost(gossip: Gossip): Host = host {
         identity { random() }
         transports { add(::TcpTransport) }
-        network { listen("/ip4/127.0.0.1/tcp/$port") }
+        network { listen("/ip4/127.0.0.1/tcp/0") }
         secureChannels { add(::NoiseXXSecureChannel) }
         muxers { +StreamMuxerProtocol.Mplex }
         protocols { +gossip }
@@ -63,7 +64,7 @@ class GossipMultipleConnectionsTest {
 
     @Test
     fun `gossip survives closing the connection its stream was opened on`() {
-        val messages = mutableListOf<MessageApi>()
+        val messages = CopyOnWriteArrayList<MessageApi>()
         gossip1.subscribe(Subscriber { }, topic)
         gossip2.subscribe(Subscriber { messages += it }, topic)
 
@@ -76,7 +77,7 @@ class GossipMultipleConnectionsTest {
 
         // Closing the connection which carries our outbound stream leaves us without one while we
         // are still connected to the peer via the other connection.
-        val streamConnection = router1.peers[0].getOutboundHandler()!!.stream.connection
+        val streamConnection = router1.submitOnEventThread { router1.peers[0].getOutboundHandler()!!.stream.connection }.join()
         val remainingConnection = connections.first { it !== streamConnection }
         streamConnection.close().get(5, TimeUnit.SECONDS)
         assertThat(remainingConnection.closeFuture()).isNotDone
@@ -110,10 +111,12 @@ class GossipMultipleConnectionsTest {
     private fun meshed(router: GossipRouter) =
         router.submitOnEventThread { router.mesh[topic.topic]?.isNotEmpty() == true }.join()
 
-    private fun gossipConnected(router: GossipRouter) =
+    // router state is only safe to read on its event thread
+    private fun gossipConnected(router: GossipRouter) = router.submitOnEventThread {
         router.peers.size == 1 &&
             router.peers[0].getInboundHandler() != null &&
             router.peers[0].getOutboundHandler() != null
+    }.join()
 
     private fun waitFor(predicate: () -> Boolean) {
         for (i in 0..100) {

@@ -33,11 +33,10 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
 
     override fun streamAdded(streamHandler: StreamHandler) {
         val stream = streamHandler.stream
-        val peerHandler = peers.find { it.peerId == stream.remotePeerId() }
+        val peerHandler = peers.find { it.peerId == stream.remotePeerId() }?.let { dropIfStale(it as SDPeerHandler) }
         if (peerHandler == null) {
             super.streamAdded(streamHandler)
         } else {
-            peerHandler as SDPeerHandler
             when {
                 peerHandler.otherStreamHandler != null -> {
                     streamHandler.closeAbruptly()
@@ -59,6 +58,22 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
                 }
             }
         }
+    }
+
+    /**
+     * A remote peer may reset one of our streams and open a new one right after, so that the new
+     * stream is added before the unregistration of the reset one reaches the event thread. Pairing
+     * the new stream with a peer whose other stream is gone would get the new stream closed as soon as
+     * that unregistration is processed, so the stale peer is dropped first.
+     *
+     * @return [peerHandler] or `null` if it was dropped
+     */
+    private fun dropIfStale(peerHandler: SDPeerHandler): SDPeerHandler? {
+        val closedStream = listOfNotNull(peerHandler.streamHandler, peerHandler.otherStreamHandler)
+            .firstOrNull { it.isChannelClosed }
+            ?: return peerHandler
+        streamDisconnected(closedStream)
+        return null
     }
 
     override fun streamActive(stream: StreamHandler) {
