@@ -289,14 +289,20 @@ class GossipV1_1Tests : GossipTestsBase() {
         //
         // The heartbeat-driven mesh maintenance paths correctly filter by isBackOff;
         // the subscribe() path historically did not.
+        //
+        // The PRUNE lands while we are still subscribed, which is the only way a peer PRUNEs us in
+        // practice, and is also required for us to record it at all: handlePrune ignores topics we
+        // have not joined. The entry then has to outlive the unsubscribe for subscribe() to have
+        // something to honour.
         val test = TwoRoutersTest()
 
         test.mockRouter.subscribe("topic1")
+        test.gossipRouter.subscribe("topic1")
 
-        // Let the mock peer's subscription propagate so it appears in topicPeers.
-        test.fuzz.timeController.addTime(1.seconds)
+        // Let the mock peer's subscription propagate and the mesh settle.
+        test.fuzz.timeController.addTime(2.seconds)
 
-        // Mock peer pre-emptively PRUNEs us with a 30-second backoff before we subscribe.
+        // Mock peer PRUNEs us with a 30-second backoff.
         val pruneMsg = Rpc.RPC.newBuilder().setControl(
             Rpc.ControlMessage.newBuilder().addPrune(
                 Rpc.ControlPrune.newBuilder()
@@ -306,10 +312,13 @@ class GossipV1_1Tests : GossipTestsBase() {
         ).build()
         test.mockRouter.sendToSingle(pruneMsg)
         test.fuzz.timeController.addTime(100.millis)
+
+        // Subnet rotation: we drop the topic and pick it up again shortly after.
+        test.gossipRouter.unsubscribe("topic1")
+        test.fuzz.timeController.addTime(100.millis)
         test.mockRouter.inboundMessages.clear()
 
-        // Now subscribe locally — this is the path that historically grafted without
-        // checking backoff.
+        // Re-subscribe — this is the path that historically grafted without checking backoff.
         test.gossipRouter.subscribe("topic1")
         test.fuzz.timeController.addTime(15.seconds)
 
@@ -411,10 +420,13 @@ class GossipV1_1Tests : GossipTestsBase() {
     @Test
     fun testSubscribeRespectsBackoffSlack() {
         // subscribe() seeds the mesh directly; it must honour the slack window as well.
+        // As in testSubscribeRespectsBackoff, the PRUNE arrives while we still hold the topic and
+        // the entry has to survive the unsubscribe.
         val test = TwoRoutersTest()
 
         test.mockRouter.subscribe("topic1")
-        test.fuzz.timeController.addTime(1.seconds)
+        test.gossipRouter.subscribe("topic1")
+        test.fuzz.timeController.addTime(2.seconds)
 
         val pruneMsg = Rpc.RPC.newBuilder().setControl(
             Rpc.ControlMessage.newBuilder().addPrune(
@@ -425,6 +437,7 @@ class GossipV1_1Tests : GossipTestsBase() {
         ).build()
         test.mockRouter.sendToSingle(pruneMsg)
         test.fuzz.timeController.addTime(100.millis)
+        test.gossipRouter.unsubscribe("topic1")
 
         // Land exactly on backoff expiry, then subscribe.
         test.fuzz.timeController.addTime(30.seconds)
