@@ -252,6 +252,30 @@ class DefaultTopicSubscriptionFilterTest {
     }
 
     @Test
+    fun `local subscription goes ahead when the filter fails to check the topic`() {
+        val failingFilter = object : TopicSubscriptionFilter {
+            override fun canSubscribe(topic: Topic): Boolean = throw IllegalStateException("not ready")
+        }
+        val routers = listOf(
+            fuzz.createTestGossipRouter { GossipRouterBuilder(subscriptionTopicSubscriptionFilter = failingFilter) },
+            fuzz.createTestRouter { executor, _, _ -> FloodRouter(executor, failingFilter) }
+        )
+
+        routers.forEach { router ->
+            val peer = fuzz.createMockRouter().also { router.connectSemiDuplex(it) }
+
+            router.router.subscribe("topic-1", "topic-2")
+            router.router.getPeerTopics().get(5, TimeUnit.SECONDS)
+
+            val announced = (peer.router as MockRouter).inboundMessages
+                .flatMap { it.subscriptionsList }
+                .filter { it.subscribe }
+                .map { it.topicid }
+            assertThat(announced).containsExactlyInAnyOrder("topic-1", "topic-2")
+        }
+    }
+
+    @Test
     fun `allow-all filter can still be configured explicitly`() {
         val router = fuzz.createTestGossipRouter {
             GossipRouterBuilder(

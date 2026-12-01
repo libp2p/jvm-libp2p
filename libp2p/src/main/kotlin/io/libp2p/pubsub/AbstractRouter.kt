@@ -407,14 +407,25 @@ abstract class AbstractRouter(
     protected open fun subscribe(topic: Topic) {
         activePeers.forEach { pendingRpcParts.getOrCreateQueue(it).addSubscribe(topic) }
         if (subscribedTopics.add(topic)) {
-            if (!subscriptionFilter.canSubscribe(topic)) {
-                logger.warn(
-                    "Subscribed to topic '{}', which the subscription filter does not accept: " +
-                        "remote subscriptions to it are ignored, so no peers will be known for it",
-                    topic
-                )
-            }
+            warnIfNotAcceptedByFilter(topic)
             notifySubscribed(topic)
+        }
+    }
+
+    private fun warnIfNotAcceptedByFilter(topic: Topic) {
+        val accepted = try {
+            subscriptionFilter.canSubscribe(topic)
+        } catch (e: Exception) {
+            // The check only feeds the warning, so a filter that fails must not stop the subscription.
+            logger.debug("Subscription filter failed to check local topic '{}'", topic, e)
+            return
+        }
+        if (!accepted) {
+            logger.warn(
+                "Subscribed to topic '{}', which the subscription filter does not accept: " +
+                    "remote subscriptions to it are ignored, so no peers will be known for it",
+                topic
+            )
         }
     }
 
