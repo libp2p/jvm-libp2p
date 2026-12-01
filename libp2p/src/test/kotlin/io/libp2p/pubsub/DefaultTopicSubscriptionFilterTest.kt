@@ -1,7 +1,10 @@
 package io.libp2p.pubsub
 
+import com.google.protobuf.ByteString
 import io.libp2p.pubsub.flood.FloodRouter
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
+import io.libp2p.tools.TestLogAppender
+import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -31,13 +34,47 @@ class DefaultTopicSubscriptionFilterTest {
 
     @ParameterizedTest
     @EnumSource(RouterType::class)
-    fun `RPC with more subscriptions than the per-peer limit is dropped`(routerType: RouterType) {
+    fun `subscriptions over the per-peer limit in one RPC are ignored`(routerType: RouterType) {
         val router = routerType.create(fuzz)
         val peer = connectPeer(router)
+        val topics = (0..DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) }
 
-        peer.send(subscribe((0..DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) }))
+        peer.send(subscribe(topics))
 
-        assertThat(topicsOf(router, peer)).isEmpty()
+        assertThat(topicsOf(router, peer)).containsExactlyInAnyOrderElementsOf(topics.dropLast(1))
+    }
+
+    @ParameterizedTest
+    @EnumSource(RouterType::class)
+    fun `topics kept do not depend on how the subscriptions are batched`(routerType: RouterType) {
+        val topics = (0..DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) }
+        val oneRpcRouter = routerType.create(fuzz)
+        val oneRpcPeer = connectPeer(oneRpcRouter)
+        val batchedRouter = routerType.create(fuzz)
+        val batchedPeer = connectPeer(batchedRouter)
+
+        oneRpcPeer.send(subscribe(topics))
+        topics.chunked(500).forEach { batchedPeer.send(subscribe(it)) }
+
+        assertThat(topicsOf(oneRpcRouter, oneRpcPeer)).isEqualTo(topicsOf(batchedRouter, batchedPeer))
+    }
+
+    @ParameterizedTest
+    @EnumSource(RouterType::class)
+    fun `messages in an RPC with subscriptions over the limit are still processed`(routerType: RouterType) {
+        val router = routerType.create(fuzz)
+        router.router.subscribe("local-topic")
+        val peer = connectPeer(router)
+        val message = Rpc.Message.newBuilder()
+            .addTopicIDs("local-topic")
+            .setSeqno(ByteString.copyFrom(ByteArray(8)))
+            .setData(ByteString.copyFromUtf8("data"))
+            .build()
+        val subscriptions = subscribe((0..DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) })
+
+        peer.send(subscriptions.toBuilder().addPublish(message).build())
+
+        assertThat(router.inboundMessages.map { it.protobufMessage }).containsExactly(message)
     }
 
     @ParameterizedTest
@@ -171,6 +208,47 @@ class DefaultTopicSubscriptionFilterTest {
 
         assertThat(topicsOf(router, peer1)).containsExactlyInAnyOrderElementsOf(topics)
         assertThat(topicsOf(router, peer2)).containsExactlyInAnyOrderElementsOf(topics)
+    }
+
+    @ParameterizedTest
+    @EnumSource(RouterType::class)
+    fun `local subscription to a topic the filter ignores logs a warning`(routerType: RouterType) {
+        val router = routerType.create(fuzz)
+        val tooLong = "a".repeat(DEFAULT_MAX_TOPIC_LENGTH + 1)
+
+        TestLogAppender().install().use { logs ->
+            router.router.subscribe("short", tooLong)
+            router.router.getPeerTopics().get(5, TimeUnit.SECONDS)
+
+            val warnings = logs.logs.filter { it.level == Level.WARN }.map { it.message.formattedMessage }
+            assertThat(warnings).hasSize(1)
+            assertThat(warnings.single()).contains(tooLong)
+        }
+    }
+
+    @Test
+    fun `local subscription is checked against the configured filter`() {
+        val maxTopicLength = DEFAULT_MAX_TOPIC_LENGTH * 2
+        val router = fuzz.createTestRouter { executor, _, _ ->
+            FloodRouter(executor, MaxTopicLengthTopicSubscriptionFilter(maxTopicLength))
+        }
+
+        TestLogAppender().install().use { logs ->
+            router.router.subscribe("a".repeat(maxTopicLength))
+            router.router.getPeerTopics().get(5, TimeUnit.SECONDS)
+
+            assertThat(logs.hasAnyWarns()).isFalse()
+        }
+    }
+
+    @Test
+    fun `large batch of new topics cancelled in the same RPC is not applied`() {
+        val topics = (0 until 10 * DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) }
+        val subscriptions = topics.map { PubsubSubscription(it, true) } + topics.map { PubsubSubscription(it, false) }
+
+        val applied = defaultTopicSubscriptionFilter().filterIncomingSubscriptions(subscriptions, setOf("existing"))
+
+        assertThat(applied).isEmpty()
     }
 
     @Test

@@ -406,7 +406,16 @@ abstract class AbstractRouter(
 
     protected open fun subscribe(topic: Topic) {
         activePeers.forEach { pendingRpcParts.getOrCreateQueue(it).addSubscribe(topic) }
-        if (subscribedTopics.add(topic)) notifySubscribed(topic)
+        if (subscribedTopics.add(topic)) {
+            if (!subscriptionFilter.canSubscribe(topic)) {
+                logger.warn(
+                    "Subscribed to topic '{}', which the subscription filter does not accept: " +
+                        "remote subscriptions to it are ignored, so no peers will be known for it",
+                    topic
+                )
+            }
+            notifySubscribed(topic)
+        }
     }
 
     override fun unsubscribe(vararg topics: Topic) {

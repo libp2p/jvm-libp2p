@@ -32,4 +32,20 @@ internal class MaxTopicLengthTopicSubscriptionFilterTest {
         )
         assertThat(result).isEqualTo(listOf(PubsubSubscription("short", true), PubsubSubscription("other", false)))
     }
+
+    @Test
+    fun `count UTF-16 code units, not bytes or code points`() {
+        // 'é' is one code unit and two UTF-8 bytes
+        assertThat(filter.canSubscribe("é".repeat(8))).isTrue()
+        assertThat(filter.canSubscribe("é".repeat(9))).isFalse()
+        // an emoji outside the BMP is two code units and four UTF-8 bytes
+        assertThat(filter.canSubscribe("\uD83D\uDE00".repeat(4))).isTrue()
+        assertThat(filter.canSubscribe("\uD83D\uDE00".repeat(4) + "a")).isFalse()
+    }
+
+    @Test
+    fun `return a request without subscriptions as it is`() {
+        val subscriptions = listOf<PubsubSubscription>()
+        assertThat(filter.filterIncomingSubscriptions(subscriptions, listOf("a"))).isSameAs(subscriptions)
+    }
 }

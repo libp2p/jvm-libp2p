@@ -28,9 +28,9 @@ internal class MaxCountTopicSubscriptionFilterTest {
                 PubsubSubscription("nope_2", false),
                 PubsubSubscription("allow_2", false),
             ),
-            listOf()
+            listOf("allow_2", "nope_2")
         )
-        assertThat(result).isEqualTo(listOf(PubsubSubscription("allow_1", true), PubsubSubscription("allow_2", false)))
+        assertThat(result).isEqualTo(listOf(PubsubSubscription("allow_2", false), PubsubSubscription("allow_1", true)))
     }
 
     @Test
@@ -137,7 +137,7 @@ internal class MaxCountTopicSubscriptionFilterTest {
             subscriptions,
             listOf("allow_1", "allow_2", "allow_3", "allow_4", "allow_5", "allow_6", "allow_7")
         )
-        assertThat(result).isEqualTo(subscriptions)
+        assertThat(result).isEqualTo(subscriptions.drop(2))
     }
 
     @Test
@@ -192,7 +192,7 @@ internal class MaxCountTopicSubscriptionFilterTest {
             PubsubSubscription("allow_10", true),
         )
         val result = filter.filterIncomingSubscriptions(subscriptions, (1..9).map { "allow_$it" })
-        assertThat(result).isEqualTo(subscriptions)
+        assertThat(result).isEqualTo(listOf(PubsubSubscription("allow_10", true)))
     }
 
     @Test
@@ -202,7 +202,56 @@ internal class MaxCountTopicSubscriptionFilterTest {
             PubsubSubscription("allow_11", false),
         )
         val result = filter.filterIncomingSubscriptions(subscriptions, (1..10).map { "allow_$it" })
-        assertThat(result).isEqualTo(subscriptions)
+        assertThat(result).isEmpty()
+    }
+
+    @Test
+    fun `return only the entries that change the subscribed topics`() {
+        val result = filter.filterIncomingSubscriptions(
+            listOf(
+                PubsubSubscription("allow_1", true),
+                PubsubSubscription("allow_2", false),
+                PubsubSubscription("allow_2", true),
+                PubsubSubscription("allow_3", false),
+                PubsubSubscription("allow_4", true),
+            ),
+            listOf("allow_1", "allow_2")
+        )
+        assertThat(result).isEqualTo(listOf(PubsubSubscription("allow_4", true)))
+    }
+
+    @Test
+    fun `return unsubscribes before subscribes`() {
+        val result = filter.filterIncomingSubscriptions(
+            listOf(
+                PubsubSubscription("allow_11", true),
+                PubsubSubscription("allow_1", false),
+                PubsubSubscription("allow_12", true),
+                PubsubSubscription("allow_2", false),
+            ),
+            (1..10).map { "allow_$it" }
+        )
+        assertThat(result).isEqualTo(
+            listOf(
+                PubsubSubscription("allow_1", false),
+                PubsubSubscription("allow_2", false),
+                PubsubSubscription("allow_11", true),
+                PubsubSubscription("allow_12", true),
+            )
+        )
+    }
+
+    @Test
+    fun `return nothing for a large batch of new topics the same request unsubscribes from`() {
+        val unlimitedPerRequest = MaxCountTopicSubscriptionFilter(Int.MAX_VALUE, 10, AllowPrefixedTopicSubscriptionFilter())
+        val topics = (1..10_000).map { "allow_new_$it" }
+
+        val result = unlimitedPerRequest.filterIncomingSubscriptions(
+            topics.map { PubsubSubscription(it, true) } + topics.map { PubsubSubscription(it, false) },
+            setOf("allow_1")
+        )
+
+        assertThat(result).isEmpty()
     }
 
     class AllowPrefixedTopicSubscriptionFilter : TopicSubscriptionFilter {

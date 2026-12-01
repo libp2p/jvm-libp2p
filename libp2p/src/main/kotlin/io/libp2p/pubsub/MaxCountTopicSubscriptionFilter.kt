@@ -1,5 +1,14 @@
 package io.libp2p.pubsub
 
+/**
+ * Rejects a request with more than [maxSubscriptionsPerRequest] subscriptions, or one that would
+ * leave the peer subscribed to more than [maxSubscribedTopics] topics. A rejected request is
+ * dropped as a whole, including any messages it carries.
+ * [MaxSubscribedTopicsTopicSubscriptionFilter] ignores only the subscriptions over the limit.
+ *
+ * Only the entries that change the peer's topics are returned, unsubscribes first, so the peer
+ * is never over the limit while the result is applied.
+ */
 class MaxCountTopicSubscriptionFilter(
     private val maxSubscriptionsPerRequest: Int,
     private val maxSubscribedTopics: Int,
@@ -20,21 +29,12 @@ class MaxCountTopicSubscriptionFilter(
         // The router calls this for every inbound RPC and most carry no subscriptions.
         if (filteredSubscriptions.isEmpty()) return filteredSubscriptions
 
-        // Subscriptions are applied in order, so only the last entry for a topic decides
-        // whether the peer ends up subscribed to it.
-        val lastActions = HashMap<Topic, Boolean>()
-        filteredSubscriptions.forEach { lastActions[it.topic] = it.subscribe }
-
-        var subscribedDelta = 0
-        lastActions.forEach { (topic, subscribe) ->
-            val currentlySubscribed = currentlySubscribedTopics.contains(topic)
-            if (subscribe && !currentlySubscribed) subscribedDelta++
-            if (!subscribe && currentlySubscribed) subscribedDelta--
-        }
-
-        if (currentlySubscribedTopics.size + subscribedDelta > maxSubscribedTopics) {
+        val changes = SubscriptionChanges.of(filteredSubscriptions, currentlySubscribedTopics)
+        val subscribedTopics =
+            currentlySubscribedTopics.size - changes.unsubscribes.size + changes.subscribes.size
+        if (subscribedTopics > maxSubscribedTopics) {
             throw InvalidMessageException("Too many subscribed topics")
         }
-        return filteredSubscriptions
+        return changes.unsubscribes + changes.subscribes
     }
 }
