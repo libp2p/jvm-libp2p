@@ -7,6 +7,7 @@ import io.libp2p.pubsub.gossip.defaultDLazy
 import io.libp2p.pubsub.gossip.defaultDLow
 import io.libp2p.pubsub.gossip.defaultDOut
 import io.libp2p.pubsub.gossip.defaultDScore
+import io.libp2p.pubsub.gossip.defaultMaxAcceptedPruneBackoff
 import java.time.Duration
 
 class GossipParamsBuilder {
@@ -119,7 +120,6 @@ class GossipParamsBuilder {
         this.maxIDontWantMessageIdsPerRpc = source.maxIDontWantMessageIdsPerRpc
         this.maxSubscriptionsPerRpc = source.maxSubscriptionsPerRpc
         this.maxTotalFields = source.maxTotalFields
-        this.maxAcceptedPruneBackoff = source.maxAcceptedPruneBackoff
     }
 
     fun D(value: Int): GossipParamsBuilder = apply { D = value }
@@ -249,7 +249,10 @@ class GossipParamsBuilder {
             maxTotalFields = maxTotalFields,
             // defaults to one heartbeat, resolved here so a custom heartbeatInterval is honoured
             backoffSlack = backoffSlack ?: heartbeatInterval!!,
-            maxAcceptedPruneBackoff = maxAcceptedPruneBackoff!!
+            // defaults to an hour or to pruneBackoff, whichever is longer, resolved here so a
+            // pruneBackoff above the hour is honoured rather than rejected by GossipParams
+            maxAcceptedPruneBackoff =
+            maxAcceptedPruneBackoff ?: defaultMaxAcceptedPruneBackoff(pruneBackoff!!)
         )
     }
 
@@ -295,6 +298,5 @@ class GossipParamsBuilder {
         check(maxControlMessageSize != null, { "maxControlMessageSize must not be null" })
         check(maxIDontWantMessageIdsPerRpc != null, { "maxIDontWantMessageIdsPerRpc must not be null" })
         check(maxSubscriptionsPerRpc != null, { "maxSubscriptionsPerRpc must not be null" })
-        check(maxAcceptedPruneBackoff != null, { "maxAcceptedPruneBackoff must not be null" })
     }
 }

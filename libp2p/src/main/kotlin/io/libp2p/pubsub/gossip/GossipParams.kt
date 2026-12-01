@@ -23,6 +23,7 @@ fun defaultDHigh(D: Int) = D * 2
 fun defaultDLazy(D: Int) = D
 fun defaultDScore(D: Int) = D * 2 / 3
 fun defaultDOut(D: Int, DLow: Int) = min(D / 2, max(DLow - 1, 0))
+fun defaultMaxAcceptedPruneBackoff(pruneBackoff: Duration): Duration = maxOf(1.hours, pruneBackoff)
 
 // floodPublishMaxMessageSizeThreshold shortcuts
 const val NEVER_FLOOD_PUBLISH = 0
@@ -366,8 +367,12 @@ data class GossipParams(
      * overflow too. Honest peers send their own prune backoff here, a minute or so in every
      * implementation, so the ceiling only ever binds on a peer asking for something absurd.
      * rust-libp2p caps it at the same hour.
+     *
+     * Defaults to an hour, or to [pruneBackoff] where that is longer: a backoff we ask our own
+     * peers for is one we must be willing to accept, so a longer [pruneBackoff] raises the
+     * ceiling with it rather than being rejected by the check below.
      */
-    val maxAcceptedPruneBackoff: Duration = 1.hours
+    val maxAcceptedPruneBackoff: Duration = defaultMaxAcceptedPruneBackoff(pruneBackoff)
 
 ) {
     init {
@@ -375,6 +380,14 @@ data class GossipParams(
         check(
             maxAcceptedPruneBackoff >= pruneBackoff,
             "maxAcceptedPruneBackoff should be >= pruneBackoff"
+        )
+        // We convert this to milliseconds on every inbound PRUNE and add the result to the
+        // current time, so it has to leave both inside a Long: Duration.toMillis() throws above
+        // 2^63 ms, and the expiry would overflow before that. Half of Long.MAX_VALUE leaves room
+        // for any epoch-millis clock, and is still several million years past any real setting.
+        check(
+            maxAcceptedPruneBackoff <= Duration.ofMillis(Long.MAX_VALUE / 2),
+            "maxAcceptedPruneBackoff is too large to convert to milliseconds"
         )
         check(D >= 0, "D should be >= 0")
         check(DOut >= 0, "DOut should be >= 0")
