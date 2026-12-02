@@ -303,9 +303,9 @@ data class GossipParams(
 
     /**
      * [maxSubscriptionsPerRpc] bounds how many subscription entries a single outbound RPC may
-     * carry. It is an outbound batching limit only: inbound subscription counts are bounded by
-     * [maxControlMessageSize], and by the [io.libp2p.pubsub.TopicSubscriptionFilter] if one is
-     * configured.
+     * carry. It is an outbound batching limit only: an inbound RPC is bounded by
+     * [maxControlMessageSize], and the [io.libp2p.pubsub.TopicSubscriptionFilter] may limit its
+     * subscriptions further.
      *
      * It exists because peers do enforce a count here, and typically drop the whole RPC when it is
      * exceeded rather than just the surplus subscriptions - go-libp2p ignores the RPC on any
