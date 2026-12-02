@@ -1,5 +1,14 @@
 package io.libp2p.pubsub
 
+/**
+ * Rejects a request with more than [maxSubscriptionsPerRequest] subscriptions, or one that would
+ * leave the peer subscribed to more than [maxSubscribedTopics] topics. A rejected request is
+ * dropped as a whole, including any messages it carries.
+ * [MaxSubscribedTopicsTopicSubscriptionFilter] ignores only the subscriptions over the limit.
+ *
+ * Only the entries that change the peer's topics are returned, unsubscribes first, so the peer
+ * is never over the limit while the result is applied.
+ */
 class MaxCountTopicSubscriptionFilter(
     private val maxSubscriptionsPerRequest: Int,
     private val maxSubscribedTopics: Int,
@@ -17,18 +26,15 @@ class MaxCountTopicSubscriptionFilter(
         }
         val filteredSubscriptions =
             delegateFilter.filterIncomingSubscriptions(subscriptions, currentlySubscribedTopics)
+        // The router calls this for every inbound RPC and most carry no subscriptions.
+        if (filteredSubscriptions.isEmpty()) return filteredSubscriptions
 
-        var unsubscribed = 0
-        var newSubscribed = 0
-        filteredSubscriptions.forEach { subscription: PubsubSubscription ->
-            val currentlySubscribed = currentlySubscribedTopics.contains(subscription.topic)
-            if (subscription.subscribe && !currentlySubscribed) newSubscribed++
-            if (!subscription.subscribe && currentlySubscribed) unsubscribed++
-        }
-
-        if (currentlySubscribedTopics.size + newSubscribed - unsubscribed > maxSubscribedTopics) {
+        val changes = SubscriptionChanges.of(filteredSubscriptions, currentlySubscribedTopics)
+        val subscribedTopics =
+            currentlySubscribedTopics.size - changes.unsubscribes.size + changes.subscribes.size
+        if (subscribedTopics > maxSubscribedTopics) {
             throw InvalidMessageException("Too many subscribed topics")
         }
-        return filteredSubscriptions
+        return changes.unsubscribes + changes.subscribes
     }
 }
