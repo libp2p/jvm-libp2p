@@ -141,6 +141,20 @@ class DefaultTopicSubscriptionFilterTest {
 
     @ParameterizedTest
     @EnumSource(RouterType::class)
+    fun `new topic is not kept when the unsubscribe making room for it comes in a later RPC`(routerType: RouterType) {
+        val router = routerType.create(fuzz)
+        val peer = connectPeer(router)
+        val topics = (0 until DEFAULT_MAX_SUBSCRIBED_TOPICS).map { topic(it) }
+        peer.send(subscribe(topics))
+
+        peer.send(subscribe("new-1"))
+        peer.send(subscribe(listOf(topic(0)), subscribe = false))
+
+        assertThat(topicsOf(router, peer)).containsExactlyInAnyOrderElementsOf(topics.drop(1))
+    }
+
+    @ParameterizedTest
+    @EnumSource(RouterType::class)
     fun `topics over the length limit do not count towards the topic limit`(routerType: RouterType) {
         val router = routerType.create(fuzz)
         val peer = connectPeer(router)
@@ -253,25 +267,33 @@ class DefaultTopicSubscriptionFilterTest {
 
     @Test
     fun `local subscription goes ahead when the filter fails to check the topic`() {
-        val failingFilter = object : TopicSubscriptionFilter {
-            override fun canSubscribe(topic: Topic): Boolean = throw IllegalStateException("not ready")
-        }
-        val routers = listOf(
-            fuzz.createTestGossipRouter { GossipRouterBuilder(subscriptionTopicSubscriptionFilter = failingFilter) },
-            fuzz.createTestRouter { executor, _, _ -> FloodRouter(executor, failingFilter) }
+        val failures = listOf<() -> Nothing>(
+            { throw IllegalStateException("not ready") },
+            { throw NotImplementedError("remote subscriptions only") }
         )
 
-        routers.forEach { router ->
-            val peer = fuzz.createMockRouter().also { router.connectSemiDuplex(it) }
+        failures.forEach { failure ->
+            val failingFilter = object : TopicSubscriptionFilter {
+                override fun canSubscribe(topic: Topic): Boolean = failure()
+            }
+            val routers = listOf(
+                fuzz.createTestGossipRouter { GossipRouterBuilder(subscriptionTopicSubscriptionFilter = failingFilter) },
+                fuzz.createTestRouter { executor, _, _ -> FloodRouter(executor, failingFilter) }
+            )
 
-            router.router.subscribe("topic-1", "topic-2")
-            router.router.getPeerTopics().get(5, TimeUnit.SECONDS)
+            routers.forEach { router ->
+                val peer = fuzz.createMockRouter().also { router.connectSemiDuplex(it) }
 
-            val announced = (peer.router as MockRouter).inboundMessages
-                .flatMap { it.subscriptionsList }
-                .filter { it.subscribe }
-                .map { it.topicid }
-            assertThat(announced).containsExactlyInAnyOrder("topic-1", "topic-2")
+                // An Error is not caught on the event thread, so it may surface here.
+                runCatching { router.router.subscribe("topic-1", "topic-2") }
+                router.router.getPeerTopics().get(5, TimeUnit.SECONDS)
+
+                val announced = (peer.router as MockRouter).inboundMessages
+                    .flatMap { it.subscriptionsList }
+                    .filter { it.subscribe }
+                    .map { it.topicid }
+                assertThat(announced).containsExactlyInAnyOrder("topic-1", "topic-2")
+            }
         }
     }
 

@@ -10,11 +10,16 @@ const val DEFAULT_MAX_TOPIC_LENGTH = 256
  * connected, so the default bounds what one peer can make it keep: at most
  * [DEFAULT_MAX_SUBSCRIBED_TOPICS] topics, each at most [DEFAULT_MAX_TOPIC_LENGTH] characters.
  * Subscriptions over either limit are ignored and the rest of the RPC is processed as usual,
- * so the topics kept for a peer do not depend on how it batches its subscriptions.
+ * so a peer announcing more topics than the limit keeps the first ones however it splits the
+ * announcement across RPCs. Unsubscribes are different: one makes room for a new topic in the
+ * same RPC or a later one, not in an earlier one.
  *
- * There is no separate limit on the subscriptions in one RPC. Peers announce all their
+ * The filter has no separate limit on the subscriptions in one RPC. Peers announce all their
  * subscriptions in a single RPC when a stream opens and may batch later changes, so only the
- * resulting number of topics is bounded.
+ * resulting number of topics is bounded. The router's own limits on an RPC still apply before
+ * the filter sees it: a gossip router drops a whole RPC whose control data is over
+ * [io.libp2p.pubsub.gossip.GossipParams.maxControlMessageSize], which with the defaults
+ * happens a little under 1000 topics of the maximum length.
  *
  * The length is counted in UTF-16 code units ([String.length]), because that is what bounds
  * the heap a kept topic takes: two bytes per unit at most, whatever its size on the wire.
@@ -42,7 +47,8 @@ interface TopicSubscriptionFilter {
     /**
      * Whether remote subscriptions to [topic] are accepted. A router also checks the topics the
      * local node subscribes to and logs a warning for one that is not accepted, because it will
-     * not learn which peers are subscribed to that topic.
+     * not learn which peers are subscribed to that topic. A filter that overrides
+     * [filterIncomingSubscriptions] has to answer the same way here, or that warning is wrong.
      */
     fun canSubscribe(topic: Topic): Boolean
 

@@ -399,24 +399,23 @@ abstract class AbstractRouter(
 
     override fun subscribe(vararg topics: Topic) {
         runOnEventThread {
+            val newTopics = topics.filterNot { it in subscribedTopics }.distinct()
             topics.forEach(::subscribe)
             flushAllPending()
+            // Last, so that whatever a filter does here the subscription has already gone out.
+            newTopics.forEach(::warnIfNotAcceptedByFilter)
         }
     }
 
     protected open fun subscribe(topic: Topic) {
         activePeers.forEach { pendingRpcParts.getOrCreateQueue(it).addSubscribe(topic) }
-        if (subscribedTopics.add(topic)) {
-            warnIfNotAcceptedByFilter(topic)
-            notifySubscribed(topic)
-        }
+        if (subscribedTopics.add(topic)) notifySubscribed(topic)
     }
 
     private fun warnIfNotAcceptedByFilter(topic: Topic) {
         val accepted = try {
             subscriptionFilter.canSubscribe(topic)
         } catch (e: Exception) {
-            // The check only feeds the warning, so a filter that fails must not stop the subscription.
             logger.debug("Subscription filter failed to check local topic '{}'", topic, e)
             return
         }

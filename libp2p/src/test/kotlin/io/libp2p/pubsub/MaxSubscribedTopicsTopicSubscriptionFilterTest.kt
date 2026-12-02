@@ -99,6 +99,20 @@ internal class MaxSubscribedTopicsTopicSubscriptionFilterTest {
     }
 
     @Test
+    fun `keep the new topics in the order the request first mentions them`() {
+        val result = filter.filterIncomingSubscriptions(
+            listOf(
+                PubsubSubscription("allow_11", true),
+                PubsubSubscription("allow_12", true),
+                PubsubSubscription("allow_11", false),
+                PubsubSubscription("allow_11", true),
+            ),
+            atLimit.take(9)
+        )
+        assertThat(result).isEqualTo(listOf(PubsubSubscription("allow_11", true)))
+    }
+
+    @Test
     fun `count a topic repeated in one request once`() {
         val result = filter.filterIncomingSubscriptions(
             listOf(
