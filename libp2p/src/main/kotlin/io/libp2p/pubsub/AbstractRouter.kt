@@ -361,8 +361,7 @@ abstract class AbstractRouter(
         broadcastInbound(msgs, receivedFrom)
     }
 
-    override fun onPeerDisconnected(peer: PeerHandler) {
-        super.onPeerDisconnected(peer)
+    override fun releasePeerState(peer: PeerHandler) {
         peersTopics.removeAllByFirst(peer)
         pendingRpcParts.onDisconnected(peer)
     }

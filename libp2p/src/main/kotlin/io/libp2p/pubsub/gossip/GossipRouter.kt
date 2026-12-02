@@ -242,12 +242,16 @@ open class GossipRouter(
 
     override fun onPeerDisconnected(peer: PeerHandler) {
         eventBroadcaster.notifyDisconnected(peer.peerId)
+        gossipExtensionsState.onPeerDisconnected(peer.peerId)
+        super.onPeerDisconnected(peer)
+    }
+
+    override fun releasePeerState(peer: PeerHandler) {
         mesh.values.forEach { it.remove(peer) }
         fanout.values.forEach { it.remove(peer) }
         acceptRequestsWhitelist -= peer
         slowPeerQueuePressure -= peer
-        gossipExtensionsState.onPeerDisconnected(peer.peerId)
-        super.onPeerDisconnected(peer)
+        super.releasePeerState(peer)
     }
 
     override fun onPeerActive(peer: PeerHandler) {

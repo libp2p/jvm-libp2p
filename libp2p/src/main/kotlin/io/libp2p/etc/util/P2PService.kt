@@ -128,6 +128,16 @@ abstract class P2PService(
      */
     open inner class PeerHandler(val streamHandler: StreamHandler) {
         open val peerId = streamHandler.stream.remotePeerId()
+
+        /**
+         * Set when the handler is removed from [peers], which happens as soon as the first of the
+         * peer's streams closes. Callbacks of the peer's other stream can still be queued behind
+         * that removal, and anything they create is keyed by a handler whose disconnect has already
+         * been and gone, so nothing would release it. Those callbacks do nothing once this is set.
+         */
+        var isDisconnected = false
+            internal set
+
         private val backpressureAwarePump = BackpressureAwarePump(
             messageWriter = BackpressureAwareAsyncWriter.createFromStreamHandler(this),
             messageSupplier = {
@@ -186,18 +196,28 @@ abstract class P2PService(
 
     protected open fun streamActive(stream: StreamHandler) {
         if (stream.aborted) return
-        activePeersMutable += stream.getPeerHandler()
-        onPeerActive(stream.getPeerHandler())
+        val peerHandler = stream.getPeerHandler()
+        if (peerHandler.isDisconnected) return
+        activePeersMutable += peerHandler
+        onPeerActive(peerHandler)
     }
 
     protected open fun streamDisconnected(stream: StreamHandler) {
         if (stream.aborted) return
         val peerHandler = stream.getPeerHandler()
+        peerHandler.isDisconnected = true
         activePeersMutable -= peerHandler
-        if (peersMutable.remove(peerHandler)) {
+        val wasConnected = peersMutable.remove(peerHandler)
+        // The peer may have reconnected since its other stream closed, and that new handler's
+        // mapping is not ours to remove.
+        peerIdToPeerHandlerMapMutable.remove(peerHandler.peerId, peerHandler)
+        // Teardown first, notification last: a listener throwing is not a reason to leave the
+        // peer's streams open or its state behind.
+        closePeerStreams(peerHandler)
+        releasePeerState(peerHandler)
+        if (wasConnected) {
             onPeerDisconnected(peerHandler)
         }
-        peerIdToPeerHandlerMapMutable -= peerHandler.peerId
     }
 
     protected open fun streamException(stream: StreamHandler, cause: Throwable) {
@@ -206,7 +226,12 @@ abstract class P2PService(
 
     protected open fun streamInbound(stream: StreamHandler, msg: Any) {
         if (stream.aborted) return
-        onInbound(stream.getPeerHandler(), msg)
+        val peerHandler = stream.getPeerHandler()
+        if (peerHandler.isDisconnected) {
+            logger.debug("Dropping message from disconnected peer {}", peerHandler)
+            return
+        }
+        onInbound(peerHandler, msg)
     }
 
     /**
@@ -233,9 +258,23 @@ abstract class P2PService(
 
     /**
      * Callback notifies that the peer stream was disconnected
-     * Invoked on event thread
+     * Invoked on event thread, once, when the first of the peer's streams closes
      */
     protected abstract fun onPeerDisconnected(peer: PeerHandler)
+
+    /**
+     * Closes the streams of a peer that is being disconnected. Invoked on event thread for every
+     * stream of the peer that closes, and before [onPeerDisconnected], so that a callback throwing
+     * cannot leave a stream open. Must be idempotent.
+     */
+    protected open fun closePeerStreams(peer: PeerHandler) {}
+
+    /**
+     * Drops whatever the service keeps keyed by [peer]. Invoked on event thread for every stream of
+     * the peer that closes, including the ones closing after [onPeerDisconnected] has already run,
+     * so it must be idempotent. Keep it free of notifications: those belong in [onPeerDisconnected].
+     */
+    protected open fun releasePeerState(peer: PeerHandler) {}
 
     /**
      * New data from the peer
