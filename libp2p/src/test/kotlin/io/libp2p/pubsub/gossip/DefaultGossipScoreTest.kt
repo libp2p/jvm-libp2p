@@ -846,6 +846,38 @@ class DefaultGossipScoreTest {
     }
 
     @Test
+    fun `peer reconnecting from another IP leaves the colocation set of its previous IP`() {
+        val addr1 = Multiaddr.fromString("/ip4/0.0.0.1")
+        val addr2 = Multiaddr.fromString("/ip4/0.0.0.2")
+        val peer1 = PeerId.random()
+        val peer2 = PeerId.random()
+        val peer3 = PeerId.random()
+
+        val peerScoreParams = GossipPeerScoreParams.builder()
+            .ipColocationFactorThreshold(2)
+            .ipColocationFactorWeight(-1.0)
+            .build()
+        val scoreParams = GossipScoreParams(peerScoreParams = peerScoreParams)
+
+        val timeController = TimeControllerImpl()
+        timeController.addTime(1.hours)
+        val executor = ControlledExecutorServiceImpl(timeController)
+        val score = DefaultGossipScore(scoreParams, executor, { timeController.time })
+
+        score.notifyConnected(peer1, addr1)
+        score.notifyConnected(peer2, addr1)
+        score.notifyConnected(peer3, addr1)
+        assertEquals(-1.0, score.score(peer2))
+        assertEquals(-1.0, score.score(peer3))
+
+        // peer1 reconnects from addr2: addr1 now holds only peer2 and peer3
+        score.notifyConnected(peer1, addr2)
+        assertEquals(0.0, score.score(peer1))
+        assertEquals(0.0, score.score(peer2))
+        assertEquals(0.0, score.score(peer3))
+    }
+
+    @Test
     fun `cached topics score is reused only while every topic score is unchanged`() {
         val topicParams1 = GossipTopicScoreParams(
             topicWeight = 1.0,
