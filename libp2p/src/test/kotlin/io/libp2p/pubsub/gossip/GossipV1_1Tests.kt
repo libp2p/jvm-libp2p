@@ -518,6 +518,50 @@ class GossipV1_1Tests : GossipTestsBase() {
     }
 
     @Test
+    fun testGraftFloodExtraPenaltyOnlyWithinThreshold() {
+        val peerScoreParams = GossipPeerScoreParams(behaviourPenaltyDecay = 1.0)
+        val test = TwoRoutersTest(scoreParams = GossipScoreParams(peerScoreParams = peerScoreParams))
+        val params = test.gossipRouter.params
+
+        test.mockRouter.subscribe("topic1")
+        test.gossipRouter.subscribe("topic1")
+
+        // 2 heartbeats - the topic should be GRAFTed
+        test.fuzz.timeController.addTime(2.seconds)
+        test.mockRouter.waitForMessage { it.hasControl() && it.control.graftCount > 0 }
+        test.mockRouter.inboundMessages.clear()
+
+        val pruneMsg = Rpc.RPC.newBuilder().setControl(
+            Rpc.ControlMessage.newBuilder().addPrune(
+                Rpc.ControlPrune.newBuilder()
+                    .setTopicID("topic1")
+                    .setBackoff(params.pruneBackoff.seconds)
+            )
+        ).build()
+        test.mockRouter.sendToSingle(pruneMsg)
+
+        val graftMsg = Rpc.RPC.newBuilder().setControl(
+            Rpc.ControlMessage.newBuilder().addGraft(
+                Rpc.ControlGraft.newBuilder().setTopicID("topic1")
+            )
+        ).build()
+
+        val peerScores = test.gossipRouter.score.testPeerScores.values.first()
+        assertEquals(0.0, peerScores.behaviorPenalty)
+
+        // a GRAFT right after the PRUNE comes within graftFloodThreshold: backoff and flood penalties
+        test.mockRouter.sendToSingle(graftMsg)
+        test.fuzz.timeController.addTime(1.seconds)
+        assertEquals(2.0, peerScores.behaviorPenalty)
+
+        // the early GRAFT refreshed the backoff; a GRAFT past graftFloodThreshold gets the backoff penalty only
+        test.fuzz.timeController.addTime(params.graftFloodThreshold + 1.seconds)
+        test.mockRouter.sendToSingle(graftMsg)
+        test.fuzz.timeController.addTime(1.seconds)
+        assertEquals(3.0, peerScores.behaviorPenalty)
+    }
+
+    @Test
     fun testNoGraftWithNegativeScore() {
         val appScore = AtomicDouble()
         val peerScoreParams = GossipPeerScoreParams(

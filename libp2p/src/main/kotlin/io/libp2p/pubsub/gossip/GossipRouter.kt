@@ -231,7 +231,9 @@ open class GossipRouter(
 
     private fun isBackOffFlood(peer: PeerHandler, topic: Topic): Boolean {
         val expire = backoffExpireTimes[peer.peerId to topic] ?: return false
-        return currentTimeSupplier() < expire - (params.pruneBackoff + params.graftFloodThreshold).toMillis()
+        // the backoff expires pruneBackoff after the PRUNE, so the GRAFT floods while it comes
+        // within graftFloodThreshold of that PRUNE
+        return currentTimeSupplier() < expire - params.pruneBackoff.toMillis() + params.graftFloodThreshold.toMillis()
     }
 
     private fun getDirectPeers(topic: Topic): List<PeerHandler> {
