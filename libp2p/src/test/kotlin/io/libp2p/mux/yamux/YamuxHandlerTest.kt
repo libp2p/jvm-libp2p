@@ -5,6 +5,7 @@ import io.libp2p.core.StreamHandler
 import io.libp2p.core.multistream.MultistreamProtocolV1
 import io.libp2p.etc.types.fromHex
 import io.libp2p.etc.types.toHex
+import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.mux.AckBacklogLimitExceededMuxerException
 import io.libp2p.mux.MuxHandler
 import io.libp2p.mux.MuxHandlerAbstractTest
@@ -487,6 +488,45 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         } else {
             assertThat(exception).isInstanceOf(AckBacklogLimitExceededMuxerException::class.java)
         }
+    }
+
+    @Test
+    fun `data frame with FIN flag delivers its data before closing the stream for reading`() {
+        val streamId = openStreamRemote()
+        val handler = childHandlers.last()
+
+        val data = "42".repeat(3).fromHex()
+        ech.writeInbound(
+            YamuxFrame(
+                streamId.toMuxId(),
+                YamuxType.DATA,
+                YamuxFlag.FIN.asSet,
+                data.size.toLong(),
+                data.toByteBuf(allocateBuf())
+            )
+        )
+
+        assertThat(handler.inboundMessages).containsExactly("424242")
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+        assertThat(handler.exceptions).isEmpty()
+    }
+
+    @Test
+    fun `frame with ACK and FIN flags acknowledges and closes the stream for reading`() {
+        val handler = openStreamLocal()
+        val streamId = readFrameOrThrow().streamId
+
+        ech.writeInbound(
+            YamuxFrame(
+                streamId.toMuxId(),
+                YamuxType.WINDOW_UPDATE,
+                setOf(YamuxFlag.ACK, YamuxFlag.FIN),
+                0
+            )
+        )
+
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+        assertThat(handler.exceptions).isEmpty()
     }
 
     companion object {
