@@ -17,13 +17,21 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.properties.Delegates
 
 const val DEFAULT_MAX_BUFFERED_CONNECTION_WRITES = 10 * 1024 * 1024 // 10 MiB
 const val DEFAULT_ACK_BACKLOG_LIMIT = 256
 
 const val INITIAL_WINDOW_SIZE = 256 * 1024
+
+// The window is a 32-bit unsigned quantity: the Length field of a window update is 32 bits
+const val MAX_WINDOW_SIZE = 0xFFFFFFFFL
+
+// Go Away error code for a protocol error
+const val GO_AWAY_PROTOCOL_ERROR = 1L
 
 open class YamuxHandler(
     override val multistreamProtocol: MultistreamProtocol,
@@ -41,7 +49,7 @@ open class YamuxHandler(
         val outbound: Boolean
     ) {
         val acknowledged = AtomicBoolean(false)
-        val sendWindowSize = AtomicInteger(initialWindowSize)
+        val sendWindowSize = AtomicLong(initialWindowSize.toLong())
         val receiveWindowSize = AtomicInteger(initialWindowSize)
         val sendBuffer = ByteBufQueue()
         var closedForWriting by Delegates.writeOnce(false)
@@ -78,8 +86,12 @@ open class YamuxHandler(
         }
 
         private fun handleWindowUpdate(msg: YamuxFrame) {
-            val delta = msg.length.toInt()
-            sendWindowSize.addAndGet(delta)
+            val newWindow = sendWindowSize.addAndGet(msg.length)
+            if (newWindow > MAX_WINDOW_SIZE) {
+                // The window no longer fits its 32-bit field: a protocol error
+                closeConnectionWithProtocolError()
+                throw InvalidFrameMuxerException("Yamux window update overflows the send window of stream $id: $newWindow")
+            }
             // try to send any buffered messages after the window update
             drainBufferAndMaybeClose()
         }
@@ -124,9 +136,9 @@ open class YamuxHandler(
         }
 
         private fun drainBufferAndMaybeClose() {
-            val maxSendLength = max(0, sendWindowSize.get())
+            val maxSendLength = min(max(0L, sendWindowSize.get()), Int.MAX_VALUE.toLong()).toInt()
             val data = sendBuffer.take(maxSendLength)
-            sendWindowSize.addAndGet(-data.readableBytes())
+            sendWindowSize.addAndGet(-data.readableBytes().toLong())
             data.sliceMaxSize(maxFrameDataLength)
                 .forEach { slicedData ->
                     val length = slicedData.readableBytes()
@@ -220,6 +232,14 @@ open class YamuxHandler(
 
     private fun abruptlyCloseConnection() {
         getChannelHandlerContext().close()
+    }
+
+    private fun closeConnectionWithProtocolError() {
+        val ctx = getChannelHandlerContext()
+        writeAndFlushFrame(
+            YamuxFrame(YamuxId.sessionId(ctx.channel().id()), YamuxType.GO_AWAY, YamuxFlag.NONE, GO_AWAY_PROTOCOL_ERROR)
+        )
+        abruptlyCloseConnection()
     }
 
     private fun validateSynRemoteMuxId(id: MuxId) {

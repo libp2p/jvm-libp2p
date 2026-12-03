@@ -6,6 +6,7 @@ import io.libp2p.core.multistream.MultistreamProtocolV1
 import io.libp2p.etc.types.fromHex
 import io.libp2p.etc.types.toHex
 import io.libp2p.mux.AckBacklogLimitExceededMuxerException
+import io.libp2p.mux.InvalidFrameMuxerException
 import io.libp2p.mux.MuxHandler
 import io.libp2p.mux.MuxHandlerAbstractTest
 import io.libp2p.mux.MuxHandlerAbstractTest.AbstractTestMuxFrame.Flag.*
@@ -411,6 +412,42 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         assertThat(msgPart3.length).isEqualTo(1L)
         assertThat(msgPart3.data!!.readableBytes()).isEqualTo(1)
         msgPart3.data!!.release()
+    }
+
+    @Test
+    fun `window update granting a window of 2^31 bytes or more lets data through`() {
+        val handler = openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // spend the whole initial window
+        handler.ctx.writeAndFlush("42".repeat(initialWindowSize).fromHex().toByteBuf(allocateBuf()))
+        readYamuxFrameOrThrow().data!!.release()
+        readYamuxFrameOrThrow().data!!.release()
+        assertThat(readYamuxFrame()).isNull()
+
+        // a valid 32-bit delta: the window is now 2^31 bytes
+        ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0x80000000L))
+
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        val frame = readFrameOrThrow()
+        assertThat(frame.data).isEqualTo("1984")
+    }
+
+    @Test
+    fun `window update past 2^32 - 1 is a protocol error`() {
+        openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // the window is initialWindowSize, so this delta takes it past 2^32 - 1
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+        }
+
+        val goAway = readYamuxFrameOrThrow()
+        assertThat(goAway.type).isEqualTo(YamuxType.GO_AWAY)
+        assertThat(goAway.id.id).isEqualTo(YamuxId.SESSION_STREAM_ID)
+        assertThat(goAway.length).isEqualTo(0x1L)
+        assertThat(ech.isOpen).isFalse()
     }
 
     @Test
