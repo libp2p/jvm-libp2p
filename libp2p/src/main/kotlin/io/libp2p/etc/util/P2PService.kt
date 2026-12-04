@@ -229,6 +229,7 @@ abstract class P2PService(
         val peerHandler = stream.getPeerHandler()
         if (peerHandler.isDisconnected) {
             logger.debug("Dropping message from disconnected peer {}", peerHandler)
+            onInboundDropped(peerHandler, msg)
             return
         }
         onInbound(peerHandler, msg)
@@ -281,6 +282,13 @@ abstract class P2PService(
      * Invoked on event thread
      */
     protected abstract fun onInbound(peer: PeerHandler, msg: Any)
+
+    /**
+     * Data from the peer discarded without reaching [onInbound], because the peer was already
+     * disconnected when the message was read from its other stream. Invoked on event thread, with
+     * [msg] still valid. Override to account for the drop; the service itself only logs it.
+     */
+    protected open fun onInboundDropped(peer: PeerHandler, msg: Any) {}
 
     /**
      * Notifies on error in peer wire communication

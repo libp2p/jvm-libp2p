@@ -28,6 +28,7 @@ class P2PServiceDisconnectedPeerTest {
     private class RecordingService(executor: ScheduledExecutorService) : P2PServiceSemiDuplex(executor) {
         val activated = mutableListOf<PeerHandler>()
         val inbound = mutableListOf<Any>()
+        val dropped = mutableListOf<Any>()
         val disconnected = mutableListOf<PeerHandler>()
         val released = mutableListOf<PeerHandler>()
         var failOnDisconnect = false
@@ -39,6 +40,9 @@ class P2PServiceDisconnectedPeerTest {
         }
         override fun onInbound(peer: PeerHandler, msg: Any) {
             inbound += msg
+        }
+        override fun onInboundDropped(peer: PeerHandler, msg: Any) {
+            dropped += msg
         }
         override fun onPeerDisconnected(peer: PeerHandler) {
             if (failOnDisconnect) throw RuntimeException("disconnect callback failed")
@@ -60,7 +64,7 @@ class P2PServiceDisconnectedPeerTest {
     }
 
     @Test
-    fun `a message read from the other stream after the peer was dropped is not processed`() {
+    fun `a message read from the other stream after the peer was dropped is reported, not processed`() {
         val ourStream = service.addStream(stream(initiator = true))
         val peerStream = service.addStream(stream(initiator = false))
         service.deliver(peerStream, "first")
@@ -69,6 +73,8 @@ class P2PServiceDisconnectedPeerTest {
         service.deliver(peerStream, "late")
 
         assertThat(service.inbound).containsExactly("first")
+        // Reported rather than silently swallowed, so the drop is countable.
+        assertThat(service.dropped).containsExactly("late")
         assertThat(service.peers).isEmpty()
     }
 

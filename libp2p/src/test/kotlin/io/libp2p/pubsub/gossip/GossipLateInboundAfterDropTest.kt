@@ -38,6 +38,7 @@ class GossipLateInboundAfterDropTest : GossipTestsBase() {
         test.mockRouter.sendToSingle(subscribeAndGraft())
         assertSoftly {
             it.assertThat(listener.rpcReceived).hasSize(1)
+            it.assertThat(listener.rpcDropped).isEmpty()
             it.assertThat(listener.meshed).containsExactly(topic)
             it.assertThat(router.getPeerTopics().join()).containsOnlyKeys(test.router2.peerId)
         }
@@ -53,6 +54,8 @@ class GossipLateInboundAfterDropTest : GossipTestsBase() {
         assertSoftly {
             // The late RPC was never processed, not processed and then cleaned up after.
             it.assertThat(listener.rpcReceived).hasSize(1)
+            // The drop is reported rather than being silent, so it moves the rpc_dropped counter.
+            it.assertThat(listener.rpcDropped).hasSize(1)
             it.assertThat(router.peers).isEmpty()
             it.assertThat(router.getPeerTopics().join()).isEmpty()
             it.assertThat(router.mesh.values.flatten()).isEmpty()
@@ -61,10 +64,14 @@ class GossipLateInboundAfterDropTest : GossipTestsBase() {
 
     private class RpcRecordingListener : GossipRouterEventListener {
         val rpcReceived = mutableListOf<Rpc.RPC>()
+        val rpcDropped = mutableListOf<Rpc.RPC>()
         val meshed = mutableListOf<Topic>()
 
         override fun notifyRpcReceived(peerId: PeerId, rpc: Rpc.RPC) {
             rpcReceived += rpc
+        }
+        override fun notifyRpcDropped(peerId: PeerId, rpc: Rpc.RPC) {
+            rpcDropped += rpc
         }
         override fun notifyMeshed(peerId: PeerId, topic: Topic) {
             meshed += topic
