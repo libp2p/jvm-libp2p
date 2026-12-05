@@ -31,6 +31,7 @@ class P2PServiceDisconnectedPeerTest {
         val dropped = mutableListOf<Any>()
         val disconnected = mutableListOf<PeerHandler>()
         val released = mutableListOf<PeerHandler>()
+        val idReleased = mutableListOf<PeerHandler>()
         var failOnDisconnect = false
 
         override fun initChannel(streamHandler: StreamHandler) {}
@@ -50,6 +51,9 @@ class P2PServiceDisconnectedPeerTest {
         }
         override fun releasePeerState(peer: PeerHandler) {
             released += peer
+        }
+        override fun releasePeerIdState(peer: PeerHandler) {
+            idReleased += peer
         }
 
         fun addStream(stream: Stream): StreamHandler = StreamHandler(stream).also { streamAdded(it) }
@@ -130,8 +134,25 @@ class P2PServiceDisconnectedPeerTest {
 
         verify { peerStream.close() }
         assertThat(service.released).containsExactly(peer)
+        // State keyed by peer id goes too, or a reconnect would inherit it.
+        assertThat(service.idReleased).containsExactly(peer)
         assertThat(service.peers).isEmpty()
         assertThat(service.peerIdToPeerHandlerMap).isEmpty()
+    }
+
+    @Test
+    fun `the second close of a dropped peer does not release the peer id state it reconnected with`() {
+        val ourStream = service.addStream(stream(initiator = true))
+        val peerStream = service.addStream(stream(initiator = false))
+        val peer = service.peers.single()
+        service.close(ourStream)
+
+        // The peer is back under a new handler while the old one still has a stream to close.
+        service.addStream(stream(initiator = false))
+        service.close(peerStream)
+
+        // Released for the handler that went, and not again for the one that took its place.
+        assertThat(service.idReleased).containsExactly(peer)
     }
 
     @Test

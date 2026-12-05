@@ -242,8 +242,14 @@ open class GossipRouter(
 
     override fun onPeerDisconnected(peer: PeerHandler) {
         eventBroadcaster.notifyDisconnected(peer.peerId)
-        gossipExtensionsState.onPeerDisconnected(peer.peerId)
         super.onPeerDisconnected(peer)
+    }
+
+    override fun releasePeerIdState(peer: PeerHandler) {
+        // Both extension negotiation flags are keyed by peer id, so they are released here rather
+        // than in releasePeerState, which runs again when the peer's other stream closes.
+        gossipExtensionsState.onPeerDisconnected(peer.peerId)
+        super.releasePeerIdState(peer)
     }
 
     override fun releasePeerState(peer: PeerHandler) {

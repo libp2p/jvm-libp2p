@@ -216,6 +216,7 @@ abstract class P2PService(
         closePeerStreams(peerHandler)
         releasePeerState(peerHandler)
         if (wasConnected) {
+            releasePeerIdState(peerHandler)
             onPeerDisconnected(peerHandler)
         }
     }
@@ -276,6 +277,15 @@ abstract class P2PService(
      * so it must be idempotent. Keep it free of notifications: those belong in [onPeerDisconnected].
      */
     protected open fun releasePeerState(peer: PeerHandler) {}
+
+    /**
+     * Drops whatever the service keeps keyed by the peer's [PeerHandler.peerId] rather than by the
+     * handler itself. Invoked on event thread exactly once, when the peer leaves [peers], and before
+     * [onPeerDisconnected], so that a callback throwing cannot leave the state behind. It must not
+     * go in [releasePeerState]: the peer can reconnect under a new handler before its old streams
+     * have all closed, and a later close would then drop the state of that new connection.
+     */
+    protected open fun releasePeerIdState(peer: PeerHandler) {}
 
     /**
      * New data from the peer
