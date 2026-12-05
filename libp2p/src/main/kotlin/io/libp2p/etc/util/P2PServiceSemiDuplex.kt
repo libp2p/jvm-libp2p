@@ -68,10 +68,15 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
         }
     }
 
-    override fun onPeerDisconnected(peer: PeerHandler) {
-        // close stream for the same peer
+    override fun closePeerStreams(peer: PeerHandler) {
+        // Close the peer's other stream too. Closing the channel rather than the handler context,
+        // because a stream added but not yet active has no context, and leaving it open would
+        // leave the peer with a stream nothing reads from or writes to.
         peer as SDPeerHandler
-        if (!peer.streamHandler.closed) peer.streamHandler.ctx?.close()
-        if (peer.otherStreamHandler?.closed == false) peer.otherStreamHandler?.ctx?.close()
+        if (!peer.streamHandler.closed) peer.streamHandler.stream.close()
+        if (peer.otherStreamHandler?.closed == false) peer.otherStreamHandler?.stream?.close()
     }
+
+    /** Nothing to notify here: the peer's streams are closed by [closePeerStreams]. */
+    override fun onPeerDisconnected(peer: PeerHandler) {}
 }
