@@ -1,4 +1,4 @@
-package io.libp2p.pubsub.waggle
+package io.libp2p.protocol.waggle
 
 import io.libp2p.core.Connection
 import io.libp2p.core.PeerId
