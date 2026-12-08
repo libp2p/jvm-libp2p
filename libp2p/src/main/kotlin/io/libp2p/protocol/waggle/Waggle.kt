@@ -90,7 +90,13 @@ class Waggle private constructor(
     @JvmOverloads
     constructor(config: WaggleConfig = WaggleConfig()) : this(config, defaultExecutor(), true)
 
-    /** Runs on [executor], which has to be single threaded. [close] leaves it running. */
+    /**
+     * Runs on [executor], which has to be single threaded. [close] leaves it running. Waggle
+     * cancels its timers on [close] and when a connection goes away; unless [executor] removes
+     * cancelled tasks from its queue (`ScheduledThreadPoolExecutor.removeOnCancelPolicy`), a
+     * cancelled timer keeps the state it refers to reachable until it would have fired, up to
+     * `reopenMaxBackoff` or `handshakeTimeout`.
+     */
     constructor(config: WaggleConfig, executor: ScheduledExecutorService) : this(config, executor, false)
 
     private val logger = LoggerFactory.getLogger(Waggle::class.java)
@@ -128,7 +134,11 @@ class Waggle private constructor(
         /** Pending reopens of streams in [recvStreams], by topic. */
         val reopenTimers = HashMap<WBytes, ScheduledFuture<*>>()
 
-        /** Cancels every timer of this connection, so none keeps it reachable after it is gone. */
+        /**
+         * Cancels every timer of this connection. With an executor that removes cancelled tasks
+         * (removeOnCancelPolicy, as the default one does) they then no longer keep it reachable;
+         * other executors hold on to a cancelled task until it would have fired.
+         */
         fun cancelTimers() {
             pendingHandshakes.values.forEach { it.cancel(false) }
             reopenTimers.values.forEach { it.cancel(false) }
@@ -185,6 +195,8 @@ class Waggle private constructor(
                 connections.values.forEach { cs ->
                     cs.recvStreams.remove(t)?.close()
                     cs.reopenTimers.remove(t)?.cancel(false)
+                    // A later subscribe starts afresh, even for a topic we had given up on.
+                    cs.reopenAttempts.remove(t)
                 }
             }
         }
@@ -572,6 +584,7 @@ class Waggle private constructor(
             try {
                 call(listener)
             } catch (e: Throwable) {
+                rethrowIfFatal(e)
                 logger.warn("Waggle event listener failed", e)
             }
         }
@@ -615,6 +628,7 @@ class Waggle private constructor(
     private fun topicAllowed(topic: WBytes): Boolean = try {
         config.topicFilter(topic.array.copyOf())
     } catch (e: Throwable) {
+        rethrowIfFatal(e)
         logger.warn("Waggle topic filter failed, rejecting the subscription", e)
         false
     }
@@ -648,6 +662,7 @@ class Waggle private constructor(
                         result.complete(block())
                     } catch (e: Throwable) {
                         result.completeExceptionally(e)
+                        rethrowIfFatal(e)
                     }
                 }
             }
@@ -683,8 +698,18 @@ class Waggle private constructor(
         try {
             block()
         } catch (e: Throwable) {
+            rethrowIfFatal(e)
             logger.error("Unexpected error on the Waggle event thread", e)
         }
+    }
+
+    /**
+     * Application code may throw any Error and we carry on (a listener's NotImplementedError must
+     * not skip the others), except a VirtualMachineError such as OutOfMemoryError, which we never
+     * swallow.
+     */
+    private fun rethrowIfFatal(e: Throwable) {
+        if (e is VirtualMachineError) throw e
     }
 }
 

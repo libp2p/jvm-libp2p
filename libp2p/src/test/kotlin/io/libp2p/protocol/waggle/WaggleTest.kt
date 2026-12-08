@@ -290,6 +290,23 @@ class WaggleTest {
     }
 
     @Test
+    fun `subscribing again after an unsubscribe starts the reopen attempts afresh`() {
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10), maxReopenAttempts = 1))
+        val b = Node(WaggleConfig(topicFilter = { false }))
+        a.connect(b)
+        a.subscribe()
+        waitFor("gave up") { a.streamFailures.lastOrNull() == false }
+        assertThat(a.streamFailures).containsExactly(true, false)
+
+        a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
+        a.subscribe()
+
+        // Rejected again, and retried again rather than given up on at once.
+        waitFor("rejected after subscribing again") { a.streamFailures.size >= 3 }
+        assertThat(a.streamFailures[2]).isTrue()
+    }
+
+    @Test
     fun `two connections to a peer carry one subscription which survives closing its connection`() {
         val a = Node()
         val b = Node()
@@ -578,13 +595,10 @@ class WaggleTest {
 
     @Test
     fun `closing stops the event thread Waggle created without waiting for its timers`() {
-        // a's reopen timer is due in an hour.
-        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)))
-        val bEventThread = eventThread()
-        val b = Node(WaggleConfig(topicFilter = { false }), bEventThread)
-        a.connect(b)
-        a.subscribe()
-        waitFor("a's reopen is pending") { a.streamFailures.isNotEmpty() }
+        val a = Node()
+        // A timer due in an hour that close() does not cancel itself: only the executor's shutdown
+        // policy can drop it.
+        a.waggle.executor.schedule({}, 1, TimeUnit.HOURS)
 
         a.waggle.close()
 
@@ -604,6 +618,9 @@ class WaggleTest {
             { WaggleConfig(maxTopicIdSize = 0) },
             { WaggleConfig(handshakeTimeout = Duration.ZERO) },
             { WaggleConfig(reopenInitialBackoff = Duration.ZERO) },
+            // Under a millisecond, which would round to no delay at all.
+            { WaggleConfig(handshakeTimeout = Duration.ofNanos(999_999)) },
+            { WaggleConfig(reopenInitialBackoff = Duration.ofNanos(999_999)) },
             { WaggleConfig(reopenInitialBackoff = Duration.ofSeconds(2), reopenMaxBackoff = Duration.ofSeconds(1)) },
             { WaggleConfig(maxReopenAttempts = -1) },
             // Durations long enough to overflow the backoff maths or Duration.toMillis.
