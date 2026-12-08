@@ -13,6 +13,10 @@ import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 class WaggleTest {
@@ -21,8 +25,11 @@ class WaggleTest {
 
     private class Message(val peer: PeerId, val objectId: ByteArray, val metadata: ByteArray?, val pieces: ByteArray?)
 
-    private inner class Node(config: WaggleConfig = WaggleConfig()) {
-        val waggle = Waggle(config)
+    private inner class Node(
+        config: WaggleConfig = WaggleConfig(),
+        executor: ScheduledExecutorService? = null
+    ) {
+        val waggle = if (executor == null) Waggle(config) else Waggle(config, executor)
         val messages = CopyOnWriteArrayList<Message>()
         val subscribedPeers = CopyOnWriteArrayList<PeerId>()
         val unsubscribedPeers = CopyOnWriteArrayList<PeerId>()
@@ -317,5 +324,37 @@ class WaggleTest {
 
         Thread.sleep(200)
         assertThat(b.messages).isEmpty()
+    }
+
+    @Test
+    fun `a send to a stream that closed before its cleanup ran fails and frees the budget`() {
+        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        // Room for one message only: a leaked slot would refuse every later send.
+        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        // Hold a's event thread, queue a send, and close b's subscription underneath it, so the
+        // send runs on a stream that is closed but not yet removed from a's state.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val send = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+        b.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
+        waitFor("a's send stream closed") {
+            a.host.host.streams.none { !it.isInitiator && it.getProtocol().getNow(null) == WAGGLE_PROTOCOL_ID }
+        }
+        release.countDown()
+
+        // It fails rather than hanging: the write's future reports the closed stream.
+        assertThat(runCatching { send.get(5, TimeUnit.SECONDS) }.exceptionOrNull()).isInstanceOf(ExecutionException::class.java)
+        waitFor("a sees b unsubscribe") { a.unsubscribedPeers.size == 1 }
+
+        // The slot came back: b subscribes again and the next send goes through.
+        b.subscribe()
+        waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
+        a.send(b, 2, null, byteArrayOf(2))
+        waitFor("b got the frame") { b.messages.size == 1 }
+        eventThread.shutdownNow()
     }
 }
