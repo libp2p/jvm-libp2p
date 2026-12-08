@@ -47,6 +47,8 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
             ackBacklogLimit,
             initialWindowSize
         ) {
+            override val goAwayCloseTimeoutMillis = 100L
+
             // MuxHandler consumes the exception. Override this behaviour for testing
             @Deprecated("Deprecated in Java")
             override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
@@ -455,33 +457,76 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         assertThat((multistreamHandler as YamuxHandler).goAwayPromise).isCompletedWithValue(0x1L)
     }
 
+    // Holds outbound writes like a congested socket or an upstream security handler would,
+    // and fails whatever is still pending when the channel closes
+    class HeldWrites : ChannelDuplexHandler() {
+        val pending = ArrayDeque<Pair<Any, ChannelPromise>>()
+
+        override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+            pending += msg to promise
+        }
+
+        override fun close(ctx: ChannelHandlerContext, promise: ChannelPromise) {
+            pending.forEach { (msg, p) ->
+                ReferenceCountUtil.release(msg)
+                p.tryFailure(ClosedChannelException())
+            }
+            pending.clear()
+            ctx.close(promise)
+        }
+
+        fun release(ctx: ChannelHandlerContext) {
+            pending.forEach { (msg, p) -> ctx.write(msg, p) }
+            pending.clear()
+            ctx.flush()
+        }
+    }
+
+    private fun holdOutboundWrites() = HeldWrites().also { ech.pipeline().addFirst("heldWrites", it) }
+
+    @Test
+    fun `frames after a protocol error are dropped while the go away write is pending`() {
+        val heldWrites = holdOutboundWrites()
+        openStreamLocal()
+        heldWrites.release(ech.pipeline().context(heldWrites))
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+        }
+        assertThat(ech.isOpen).isTrue()
+
+        // Processing this frame would throw UnknownStreamIdMuxerException: not throwing proves it was dropped
+        val data = allocateBuf().writeBytes("1984".fromHex())
+        ech.writeInbound(YamuxFrame(YamuxId(parentChannelId, 99), YamuxType.DATA, YamuxFlag.NONE, 2, data))
+        // allocateBuf() starts at 2 references, one is ours. Only checks that the buffer is not leaked
+        assertThat(data.refCnt()).isEqualTo(1)
+
+        // frames without data are dropped too
+        ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+        assertThat(ech.isOpen).isTrue()
+    }
+
+    @Test
+    fun `protocol error closes the channel after a timeout if the go away write never completes`() {
+        val heldWrites = holdOutboundWrites()
+        openStreamLocal()
+        heldWrites.release(ech.pipeline().context(heldWrites))
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+        }
+        assertThat(ech.isOpen).isTrue()
+
+        Thread.sleep(200)
+        ech.runScheduledPendingTasks()
+        assertThat(ech.isOpen).isFalse()
+    }
+
     @Test
     fun `protocol error keeps the channel open until the go away frame is written`() {
-        // Holds outbound writes like a congested socket or an upstream security handler would,
-        // and fails whatever is still pending when the channel closes
-        val heldWrites = object : ChannelDuplexHandler() {
-            val pending = ArrayDeque<Pair<Any, ChannelPromise>>()
-
-            override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
-                pending += msg to promise
-            }
-
-            override fun close(ctx: ChannelHandlerContext, promise: ChannelPromise) {
-                pending.forEach { (msg, p) ->
-                    ReferenceCountUtil.release(msg)
-                    p.tryFailure(ClosedChannelException())
-                }
-                pending.clear()
-                ctx.close(promise)
-            }
-
-            fun release(ctx: ChannelHandlerContext) {
-                pending.forEach { (msg, p) -> ctx.write(msg, p) }
-                pending.clear()
-                ctx.flush()
-            }
-        }
-        ech.pipeline().addFirst("heldWrites", heldWrites)
+        val heldWrites = holdOutboundWrites()
         val heldWritesCtx = ech.pipeline().context(heldWrites)
 
         openStreamLocal()
