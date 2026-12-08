@@ -3,7 +3,7 @@ syntax = "proto2";
 // Waggle wire format, as in libp2p/specs#732 @ 9328b68.
 package waggle.pb;
 
-option java_package = "io.libp2p.pubsub.waggle.pb";
+option java_package = "io.libp2p.protocol.waggle.pb";
 option java_outer_classname = "WaggleRpc";
 
 // First and only message a subscriber writes on a topic stream it opened.

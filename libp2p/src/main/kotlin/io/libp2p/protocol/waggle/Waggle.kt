@@ -1,4 +1,4 @@
-package io.libp2p.pubsub.waggle
+package io.libp2p.protocol.waggle
 
 import com.google.protobuf.ByteString
 import io.libp2p.core.Connection
@@ -11,8 +11,8 @@ import io.libp2p.core.multistream.ProtocolDescriptor
 import io.libp2p.etc.types.WBytes
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
-import io.libp2p.pubsub.waggle.pb.WaggleRpc.ObjectPieces
-import io.libp2p.pubsub.waggle.pb.WaggleRpc.TopicSubscription
+import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
+import io.libp2p.protocol.waggle.pb.WaggleRpc.TopicSubscription
 import io.netty.channel.Channel
 import io.netty.channel.ChannelFuture
 import io.netty.channel.ChannelHandlerContext

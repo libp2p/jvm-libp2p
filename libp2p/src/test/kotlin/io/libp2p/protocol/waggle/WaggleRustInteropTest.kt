@@ -1,7 +1,7 @@
 @file:Suppress("OPT_IN_IS_NOT_ENABLED") // OptIn is itself experimental in Kotlin 1.6
 @file:OptIn(ExperimentalWaggleApi::class)
 
-package io.libp2p.pubsub.waggle
+package io.libp2p.protocol.waggle
 
 import io.libp2p.core.Connection
 import io.libp2p.core.Host
@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit
  * ```
  * (cd libp2p/src/test/rust/waggle-peer && cargo build --release)
  * WAGGLE_RUST_PEER=$PWD/libp2p/src/test/rust/waggle-peer/target/release/waggle-peer \
- *   ./gradlew :libp2p:test --tests "io.libp2p.pubsub.waggle.WaggleRustInteropTest"
+ *   ./gradlew :libp2p:test --tests "io.libp2p.protocol.waggle.WaggleRustInteropTest"
  * ```
  */
 @EnabledIfEnvironmentVariable(named = "WAGGLE_RUST_PEER", matches = ".+")
