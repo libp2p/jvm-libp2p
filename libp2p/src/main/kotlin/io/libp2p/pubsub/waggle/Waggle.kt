@@ -11,10 +11,10 @@ import io.libp2p.core.multistream.ProtocolDescriptor
 import io.libp2p.etc.types.WBytes
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
-import io.netty.channel.ChannelDuplexHandler
+import io.netty.channel.Channel
+import io.netty.channel.ChannelFuture
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
-import io.netty.channel.ChannelPromise
 import io.netty.handler.codec.protobuf.ProtobufDecoder
 import io.netty.handler.codec.protobuf.ProtobufEncoder
 import io.netty.handler.codec.protobuf.ProtobufVarint32LengthFieldPrepender
@@ -77,7 +77,7 @@ class Waggle @JvmOverloads constructor(
         var primary: ConnState? = null
 
         /** The stream to write [topic]'s messages to: on the primary connection if the remote subscribed there. */
-        fun sendStream(topic: WBytes): Pair<ConnState, Stream>? {
+        fun sendStream(topic: WBytes): Pair<ConnState, SendStreamHandler>? {
             primary?.also { p -> p.sendStreams[topic]?.also { return p to it } }
             for (cs in connections) cs.sendStreams[topic]?.also { return cs to it }
             return null
@@ -86,7 +86,7 @@ class Waggle @JvmOverloads constructor(
 
     private class ConnState(val connection: Connection, val peer: PeerState) {
         /** Streams the remote opened, by topic: we write ObjectPieces to them. */
-        val sendStreams = HashMap<WBytes, Stream>()
+        val sendStreams = HashMap<WBytes, SendStreamHandler>()
 
         /** Streams we opened, by topic: we read ObjectPieces from them. Only on the peer's primary connection. */
         val recvStreams = HashMap<WBytes, Stream>()
@@ -96,9 +96,6 @@ class Waggle @JvmOverloads constructor(
         var queuedMessages = 0
         var queuedBytes = 0L
     }
-
-    /** What we hand to a send stream: the frame, and a future completed when it is written. */
-    private class Outbound(val message: ObjectPieces, val written: CompletableFuture<Unit>)
 
     // Everything below is confined to the event thread.
     private val subscribedTopics = HashMap<WBytes, WaggleTopicHandler>()
@@ -151,7 +148,7 @@ class Waggle @JvmOverloads constructor(
     ): CompletableFuture<Unit> {
         val written = CompletableFuture<Unit>()
         submit {
-            val (cs, stream) = peers[peer]?.sendStream(WBytes(topic)) ?: throw PeerNotSubscribedException()
+            val (cs, sendStream) = peers[peer]?.sendStream(WBytes(topic)) ?: throw PeerNotSubscribedException()
             val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
             metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
             pieces?.also { builder.pieces = ByteString.copyFrom(it) }
@@ -163,9 +160,25 @@ class Waggle @JvmOverloads constructor(
             ) {
                 throw QueueFullException()
             }
+            // The budget is released by the write's own future, which completes in every case,
+            // including a stream that closed before our cleanup removed it from sendStreams.
+            val future = sendStream.write(msg)
             cs.queuedMessages++
             cs.queuedBytes += size
-            stream.writeAndFlush(Outbound(msg, written))
+            future.addListener { result ->
+                onEventThread {
+                    cs.queuedMessages--
+                    cs.queuedBytes -= size
+                }
+                if (result.isSuccess) {
+                    written.complete(Unit)
+                } else {
+                    written.completeExceptionally(result.cause())
+                    // A stream that cannot be written to is no subscription any more. A QUIC peer
+                    // that stopped reading shows up only here, as a failed write.
+                    sendStream.stream.close()
+                }
+            }
         }.whenComplete { _, error -> if (error != null) written.completeExceptionally(error.cause ?: error) }
         return written
     }
@@ -194,7 +207,8 @@ class Waggle @JvmOverloads constructor(
         stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
         stream.pushHandler(ProtobufDecoder(TopicSubscription.getDefaultInstance()))
         stream.pushHandler(ProtobufEncoder())
-        stream.pushHandler(SendStreamHandler(stream))
+        val handler = SendStreamHandler(stream)
+        stream.pushHandler(handler)
         onEventThread {
             // Counted from stream open, so half-open streams cannot exceed the cap.
             val cs = connState(stream.connection) ?: return@onEventThread
@@ -207,7 +221,7 @@ class Waggle @JvmOverloads constructor(
             executor.schedule(
                 {
                     guarded {
-                        if (cs.sendStreams.values.none { it === stream } && !stream.closeFuture().isDone) {
+                        if (cs.sendStreams.values.none { it === handler } && !stream.closeFuture().isDone) {
                             logger.debug("No Waggle handshake from {} in time", cs.peer.peerId)
                             stream.close()
                         }
@@ -236,8 +250,19 @@ class Waggle @JvmOverloads constructor(
     }
 
     /** Handler on a stream the remote opened. Reads the handshake, then the stream is write-only. */
-    private inner class SendStreamHandler(private val stream: Stream) : ChannelDuplexHandler() {
+    private inner class SendStreamHandler(val stream: Stream) : ChannelInboundHandlerAdapter() {
         private var subscribed = false
+        private lateinit var channel: Channel
+
+        override fun handlerAdded(ctx: ChannelHandlerContext) {
+            channel = ctx.channel()
+        }
+
+        /**
+         * Writes [message] through the whole pipeline. Unlike [Stream.writeAndFlush] this returns the
+         * write's future, which completes even when the stream is already closed and its handlers gone.
+         */
+        fun write(message: ObjectPieces): ChannelFuture = channel.writeAndFlush(message)
 
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
             if (subscribed || msg !is TopicSubscription) {
@@ -247,29 +272,7 @@ class Waggle @JvmOverloads constructor(
             }
             subscribed = true
             val topic = WBytes(msg.topicID.toByteArray())
-            onEventThread { remoteSubscribed(stream, topic) }
-        }
-
-        override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
-            val outbound = msg as Outbound
-            val size = outbound.message.serializedSize
-            promise.addListener { result ->
-                onEventThread {
-                    connections[stream.connection]?.also {
-                        it.queuedMessages--
-                        it.queuedBytes -= size
-                    }
-                }
-                if (result.isSuccess) {
-                    outbound.written.complete(Unit)
-                } else {
-                    outbound.written.completeExceptionally(result.cause())
-                    // A stream that cannot be written to is no subscription any more. A QUIC peer
-                    // that stopped reading shows up only here, as a failed write.
-                    stream.close()
-                }
-            }
-            ctx.write(outbound.message, promise)
+            onEventThread { remoteSubscribed(this, topic) }
         }
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -403,7 +406,8 @@ class Waggle @JvmOverloads constructor(
         listeners.forEach { it.onStreamFailed(cs.peer.peerId, cs.connection, topic.array, cause, willRetry) }
     }
 
-    private fun remoteSubscribed(stream: Stream, topic: WBytes) {
+    private fun remoteSubscribed(handler: SendStreamHandler, topic: WBytes) {
+        val stream = handler.stream
         val cs = connState(stream.connection)
         if (cs == null ||
             topic.array.size > config.maxTopicIdSize ||
@@ -415,10 +419,10 @@ class Waggle @JvmOverloads constructor(
             return
         }
         val peer = cs.peer
-        cs.sendStreams[topic] = stream
+        cs.sendStreams[topic] = handler
         stream.closeFuture().thenRun {
             onEventThread {
-                if (cs.sendStreams[topic] === stream) {
+                if (cs.sendStreams[topic] === handler) {
                     cs.sendStreams.remove(topic)
                     listeners.forEach { it.onUnsubscribed(peer.peerId, cs.connection, topic.array) }
                 }
