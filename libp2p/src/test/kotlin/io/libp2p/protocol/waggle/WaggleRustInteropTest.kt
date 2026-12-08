@@ -101,7 +101,7 @@ class WaggleRustInteropTest {
 
     /** The jvm-libp2p side: a host that only dials. */
     private inner class Jvm(transport: String, config: WaggleConfig = WaggleConfig()) {
-        val waggle = Waggle(config)
+        val waggle = Waggle(config).also { waggles += it }
         val messages = CopyOnWriteArrayList<Message>()
         val subscribed = CopyOnWriteArrayList<PeerId>()
         val unsubscribed = CopyOnWriteArrayList<PeerId>()
@@ -153,8 +153,11 @@ class WaggleRustInteropTest {
     @AfterEach
     fun cleanup() {
         rustPeers.forEach { it.stop() }
+        waggles.forEach { it.close() }
         hosts.forEach { it.stop().get(5, TimeUnit.SECONDS) }
     }
+
+    private val waggles = CopyOnWriteArrayList<Waggle>()
 
     private fun rustPeer(vararg args: String) = RustPeer(*args).also { rustPeers += it }
 

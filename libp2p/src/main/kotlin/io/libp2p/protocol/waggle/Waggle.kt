@@ -60,7 +60,10 @@ const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
  * from the moment it is handed to the stream until its write completes; over budget, sends fail
  * fast. When a write completes depends on the transport, and so does what the budget bounds:
  * - QUIC: once QUIC has taken the data into the stream's flow-control window. A peer that reads
- *   slowly holds writes back, so the budget bounds memory.
+ *   slowly holds writes back, so the budget bounds memory. A peer that stops reading without
+ *   closing the stream holds them back for good: the writes neither complete nor fail, nothing
+ *   closes the stream, and the budget stays taken, so every later send on that connection, on
+ *   any topic, fails with [QueueFullException] until the stream or the connection closes.
  * - Mplex: as soon as the frame is queued on the connection. Mplex does not bound that queue, so
  *   the budget bounds nothing: what a slow peer does not read piles up on the connection.
  * - Yamux: as soon as the frame is sent within the stream's window or held in Yamux's send
@@ -151,18 +154,25 @@ class Waggle private constructor(
      * Opens a subscription stream for [topic] to every current and future peer. Every message a
      * peer sends on it goes to [handler]. Fails if the topic is already subscribed.
      */
-    fun subscribe(topic: ByteArray, handler: WaggleTopicHandler): CompletableFuture<Unit> = submit {
+    fun subscribe(topic: ByteArray, handler: WaggleTopicHandler): CompletableFuture<Unit> {
+        // Copied here, not on the event thread: the caller may reuse its buffer once we return.
         val t = WBytes(topic.copyOf())
+        return submit { subscribe(t, handler) }
+    }
+
+    private fun subscribe(t: WBytes, handler: WaggleTopicHandler) {
         check(t !in subscribedTopics) { "already subscribed to this topic" }
         subscribedTopics[t] = handler
         peers.values.forEach { peer -> peer.primary?.also { openRecvStream(it, t) } }
     }
 
     /** Closes our subscription streams for [topic]. */
-    fun unsubscribe(topic: ByteArray): CompletableFuture<Unit> = submit {
-        val t = WBytes(topic)
-        if (subscribedTopics.remove(t) != null) {
-            connections.values.forEach { it.recvStreams.remove(t)?.close() }
+    fun unsubscribe(topic: ByteArray): CompletableFuture<Unit> {
+        val t = WBytes(topic.copyOf())
+        return submit {
+            if (subscribedTopics.remove(t) != null) {
+                connections.values.forEach { it.recvStreams.remove(t)?.close() }
+            }
         }
     }
 
@@ -171,8 +181,11 @@ class Waggle private constructor(
      * we do not. Messages to one peer on one topic are written in the order they were sent.
      *
      * Completes when the message has been written to the stream. Fails, without queueing
-     * anything, with [PeerNotSubscribedException], [QueueFullException], or
-     * [IllegalArgumentException] when the message exceeds `maxFrameSize`.
+     * anything, with [PeerNotSubscribedException], [QueueFullException],
+     * [IllegalArgumentException] when the message exceeds `maxFrameSize`, or
+     * [IllegalStateException] once this instance is closed.
+     *
+     * All arrays are copied before this returns, so the caller may reuse them.
      */
     fun send(
         topic: ByteArray,
@@ -181,13 +194,16 @@ class Waggle private constructor(
         metadata: ByteArray?,
         pieces: ByteArray?
     ): CompletableFuture<Unit> {
+        // Built here, not on the event thread: ByteString.copyFrom copies, and the caller may reuse
+        // its buffers once we return.
+        val t = WBytes(topic.copyOf())
+        val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
+        metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
+        pieces?.also { builder.pieces = ByteString.copyFrom(it) }
+        val msg = builder.build()
         val written = CompletableFuture<Unit>()
         submit {
-            val (cs, sendStream) = peers[peer]?.sendStream(WBytes(topic)) ?: throw PeerNotSubscribedException()
-            val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
-            metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
-            pieces?.also { builder.pieces = ByteString.copyFrom(it) }
-            val msg = builder.build()
+            val (cs, sendStream) = peers[peer]?.sendStream(t) ?: throw PeerNotSubscribedException()
             val size = msg.serializedSize
             require(size <= config.maxFrameSize) { "frame of $size bytes exceeds maxFrameSize ${config.maxFrameSize}" }
             if (cs.queuedMessages >= config.maxQueuedMessagesPerConnection ||
@@ -209,8 +225,9 @@ class Waggle private constructor(
                     written.complete(Unit)
                 } else {
                     written.completeExceptionally(result.cause())
-                    // A stream that cannot be written to is no subscription any more. A QUIC peer
-                    // that stopped reading shows up only here, as a failed write.
+                    // A stream that cannot be written to is no subscription any more. Note that a
+                    // QUIC peer that merely stops reading never gets here: its writes stay pending
+                    // in flow control, neither completing nor failing (see the class KDoc).
                     sendStream.stream.close()
                 }
             }
@@ -219,9 +236,9 @@ class Waggle private constructor(
     }
 
     /** Peers that currently hold a subscription to [topic] with us. */
-    fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> = submit {
-        val t = WBytes(topic)
-        peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet()
+    fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> {
+        val t = WBytes(topic.copyOf())
+        return submit { peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet() }
     }
 
     /**
@@ -499,24 +516,29 @@ class Waggle private constructor(
     private fun reopenRecvStream(cs: ConnState, topic: WBytes, cause: Throwable?) {
         val attempts = cs.reopenAttempts[topic] ?: 0
         val willRetry = attempts < config.maxReopenAttempts
+        if (willRetry) {
+            cs.reopenAttempts[topic] = attempts + 1
+            val delay = (config.reopenInitialBackoff.toMillis() shl attempts.coerceAtMost(20))
+                .coerceAtMost(config.reopenMaxBackoff.toMillis())
+            schedule(Duration.ofMillis(delay)) { if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic) }
+        }
+        // Last, so that nothing a listener does can skip our own bookkeeping.
         notifyStreamFailed(cs, topic, cause, willRetry)
-        if (!willRetry) return
-        cs.reopenAttempts[topic] = attempts + 1
-        val delay = (config.reopenInitialBackoff.toMillis() shl attempts.coerceAtMost(20))
-            .coerceAtMost(config.reopenMaxBackoff.toMillis())
-        schedule(Duration.ofMillis(delay)) { if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic) }
     }
 
     private fun notifyStreamFailed(cs: ConnState, topic: WBytes, cause: Throwable?, willRetry: Boolean) {
         notifyListeners { it.onStreamFailed(cs.peer.peerId, cs.connection, topic.array.copyOf(), cause, willRetry) }
     }
 
-    /** Calls every listener, each on its own: one that throws neither stops the others nor our own work. */
+    /**
+     * Calls every listener, each on its own: one that throws, even an Error such as the one TODO()
+     * throws, neither stops the others nor our own work.
+     */
     private fun notifyListeners(call: (WaggleEventListener) -> Unit) {
         listeners.forEach { listener ->
             try {
                 call(listener)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 logger.warn("Waggle event listener failed", e)
             }
         }
@@ -525,7 +547,13 @@ class Waggle private constructor(
     private fun remoteSubscribed(handler: SendStreamHandler, topic: WBytes) {
         val stream = handler.stream
         val cs = connState(stream.connection)
+        val wasPending = cs?.pendingHandshakes?.remove(stream)?.also { it.cancel(false) } != null
+        // A stream we refused (over the inbound stream cap, handshake timed out) or whose close is
+        // under way for any other reason is no subscription, even if its handshake was read first.
+        // Its pending handshake entry is gone in the first case, its closeFuture done in the second.
         if (cs == null ||
+            !wasPending ||
+            stream.closeFuture().isDone ||
             topic.array.size > config.maxTopicIdSize ||
             topic in cs.sendStreams ||
             !config.topicFilter(topic.array.copyOf())
@@ -534,7 +562,6 @@ class Waggle private constructor(
             stream.close()
             return
         }
-        cs.pendingHandshakes.remove(stream)?.cancel(false)
         val peer = cs.peer
         cs.sendStreams[topic] = handler
         stream.closeFuture().thenRun {
@@ -617,7 +644,15 @@ class Waggle private constructor(
     }
 }
 
-/** One daemon thread. Cancelled timers leave its queue at once instead of when they would have fired. */
+/**
+ * One daemon thread. Cancelled timers leave its queue at once instead of when they would have
+ * fired, and on shutdown the pending ones are dropped: the thread then ends as soon as the tasks
+ * already queued, such as the cleanup [Waggle.close] queues, have run.
+ */
 private fun defaultExecutor(): ScheduledExecutorService =
     ScheduledThreadPoolExecutor(1) { r -> Thread(r, "waggle-event-thread").also { it.isDaemon = true } }
-        .apply { removeOnCancelPolicy = true }
+        .apply {
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
+            continueExistingPeriodicTasksAfterShutdownPolicy = false
+        }
