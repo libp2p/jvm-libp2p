@@ -317,6 +317,7 @@ class DefaultGossipScore(
         }
         getPeerScores(peerId).apply {
             connectedTimeMillis = curTimeMillis()
+            disconnectedTimeMillis = 0
             getPeerIp(peerId)?.also { peerIPToId.add(peerId, it) }
         }
     }

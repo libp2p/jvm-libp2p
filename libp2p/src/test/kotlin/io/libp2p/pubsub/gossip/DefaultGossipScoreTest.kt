@@ -878,6 +878,50 @@ class DefaultGossipScoreTest {
     }
 
     @Test
+    fun `peer reconnecting within retainScore is not buried once retainScore passes`() {
+        val addr1 = Multiaddr.fromString("/ip4/0.0.0.1")
+        val addr2 = Multiaddr.fromString("/ip4/0.0.0.2")
+        val peer1 = PeerId.random()
+        val peer2 = PeerId.random()
+        val peer3 = PeerId.random()
+        val peer4 = PeerId.random()
+        val peer5 = PeerId.random()
+
+        val peerScoreParams = GossipPeerScoreParams.builder()
+            .ipColocationFactorThreshold(2)
+            .ipColocationFactorWeight(-1.0)
+            .build()
+        val scoreParams = GossipScoreParams(peerScoreParams = peerScoreParams)
+
+        val timeController = TimeControllerImpl()
+        timeController.addTime(1.hours)
+        val executor = ControlledExecutorServiceImpl(timeController)
+        val score = DefaultGossipScore(scoreParams, executor, { timeController.time })
+
+        score.notifyConnected(peer1, addr1)
+        score.notifyConnected(peer2, addr1)
+        score.notifyConnected(peer3, addr1)
+        score.notifyConnected(peer4, addr2)
+        score.notifyConnected(peer5, addr2)
+
+        // peer1 disconnects and reconnects from addr2, as the router does
+        score.notifyDisconnected(peer1)
+        score.notifyConnected(peer1, addr2)
+        assertEquals(-1.0, score.score(peer1))
+        assertEquals(-1.0, score.score(peer4))
+        assertEquals(0.0, score.score(peer2))
+        assertEquals(0.0, score.score(peer3))
+
+        // peer1 is still connected, so it must not be buried
+        timeController.addTime(peerScoreParams.retainScore + 1.seconds)
+        score.refreshScores()
+        assertEquals(-1.0, score.score(peer1))
+        assertEquals(-1.0, score.score(peer4))
+        assertEquals(0.0, score.score(peer2))
+        assertEquals(0.0, score.score(peer3))
+    }
+
+    @Test
     fun `cached topics score is reused only while every topic score is unchanged`() {
         val topicParams1 = GossipTopicScoreParams(
             topicWeight = 1.0,
