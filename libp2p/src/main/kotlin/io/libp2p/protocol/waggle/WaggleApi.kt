@@ -38,7 +38,8 @@ interface WaggleEventListener {
      * - it could not be opened ([cause] is set; typically the peer does not speak Waggle; never retried),
      * - the remote closed it ([cause] is null), or
      * - we closed it because the connection's inbound queue was full ([cause] is an [InboundQueueFullException]).
-     * @param willRetry the stream will be reopened after a backoff
+     * @param willRetry the stream will be reopened after a backoff. False once out of attempts, or
+     * when the executor refused the reopen timer.
      */
     fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {}
 }
@@ -61,14 +62,15 @@ data class WaggleConfig(
     /** Inbound subscription streams per connection, counted from stream open. */
     val maxInboundStreamsPerConnection: Int = 50,
     val maxTopicIdSize: Int = 1024,
-    /** An inbound stream that has not sent its TopicSubscription after this long is closed. */
+    /** An inbound stream that has not sent its TopicSubscription after this long is closed. At most a day. */
     val handshakeTimeout: Duration = Duration.ofSeconds(5),
     /** Delay before the first attempt to reopen a subscription stream the remote closed; doubles per attempt. */
     val reopenInitialBackoff: Duration = Duration.ofSeconds(1),
+    /** At most a day. */
     val reopenMaxBackoff: Duration = Duration.ofSeconds(60),
     /** Consecutive reopen attempts without receiving anything before giving up on a stream. */
     val maxReopenAttempts: Int = 5,
-    /** Inbound subscriptions to topics this rejects are closed. Called on the event thread. */
+    /** Inbound subscriptions to topics this rejects are closed; a filter that throws rejects. Called on the event thread. */
     val topicFilter: (ByteArray) -> Boolean = { true }
 ) {
     init {
@@ -82,10 +84,17 @@ data class WaggleConfig(
         require(maxInboundBytesPerConnection >= maxFrameSize) { "maxInboundBytesPerConnection must be at least maxFrameSize" }
         require(maxInboundStreamsPerConnection > 0) { "maxInboundStreamsPerConnection must be positive" }
         require(maxTopicIdSize > 0) { "maxTopicIdSize must be positive" }
-        require(!handshakeTimeout.isNegative && !handshakeTimeout.isZero) { "handshakeTimeout must be positive" }
-        require(!reopenInitialBackoff.isNegative && !reopenInitialBackoff.isZero) { "reopenInitialBackoff must be positive" }
-        require(reopenMaxBackoff >= reopenInitialBackoff) { "reopenMaxBackoff must be at least reopenInitialBackoff" }
+        require(handshakeTimeout > Duration.ZERO && handshakeTimeout <= MAX_DURATION) { "handshakeTimeout must be positive and at most a day" }
+        require(reopenInitialBackoff > Duration.ZERO) { "reopenInitialBackoff must be positive" }
+        require(reopenMaxBackoff >= reopenInitialBackoff && reopenMaxBackoff <= MAX_DURATION) {
+            "reopenMaxBackoff must be at least reopenInitialBackoff and at most a day"
+        }
         require(maxReopenAttempts >= 0) { "maxReopenAttempts must not be negative" }
+    }
+
+    private companion object {
+        /** Upper bound of the durations: keeps the backoff maths and Duration.toMillis far from overflowing. */
+        val MAX_DURATION: Duration = Duration.ofDays(1)
     }
 }
 

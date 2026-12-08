@@ -14,12 +14,15 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.time.Duration
+import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -105,9 +108,18 @@ class WaggleTest {
 
     @AfterEach
     fun cleanup() {
+        // First, so that a test which failed while holding an event thread does not leak it.
+        executors.forEach { it.shutdownNow() }
         waggles.forEach { it.close() }
         hostFactory.shutdown()
     }
+
+    private val executors = CopyOnWriteArrayList<ScheduledExecutorService>()
+
+    /** An executor shut down after the test, whatever its outcome. */
+    private fun <T : ScheduledExecutorService> eventThread(executor: T): T = executor.also { executors += it }
+
+    private fun eventThread() = eventThread(Executors.newSingleThreadScheduledExecutor())
 
     private fun waitFor(what: String, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000
@@ -330,7 +342,7 @@ class WaggleTest {
 
     @Test
     fun `a full connection queue refuses the send`() {
-        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val eventThread = eventThread()
         val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
         val b = Node()
         a.connect(b)
@@ -350,12 +362,33 @@ class WaggleTest {
         waitFor("the first message arrives") { b.messages.size == 1 }
         Thread.sleep(200)
         assertThat(b.messages.map { it.objectId[0] }).containsExactly(1)
-        eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `a full connection byte budget refuses the send`() {
+        val eventThread = eventThread()
+        // Room for one 55-byte frame, not two.
+        val a = Node(WaggleConfig(maxFrameSize = 100, maxQueuedBytesPerConnection = 100), eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        // As above: the first write's release is queued behind the second send.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, ByteArray(50))
+        val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, ByteArray(50))
+        release.countDown()
+
+        first.get(5, TimeUnit.SECONDS)
+        assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+            .isInstanceOf(QueueFullException::class.java)
+        waitFor("the first message arrives") { b.messages.size == 1 }
     }
 
     @Test
     fun `a send to a stream that closed before its cleanup ran fails and frees the budget`() {
-        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val eventThread = eventThread()
         // Room for one message only: a leaked slot would refuse every later send.
         val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
         val b = Node()
@@ -382,7 +415,6 @@ class WaggleTest {
         waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
         a.send(b, 2, null, byteArrayOf(2))
         waitFor("b got the frame") { b.messages.size == 1 }
-        eventThread.shutdownNow()
     }
 
     @Test
@@ -431,7 +463,7 @@ class WaggleTest {
 
     @Test
     fun `handshake timers do not outlive their stream`() {
-        val eventThread = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+        val eventThread = eventThread(ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true })
         val a = Node()
         val b = Node(WaggleConfig(handshakeTimeout = Duration.ofHours(1)), eventThread)
         a.connect(b)
@@ -443,12 +475,11 @@ class WaggleTest {
         silent.dial(a.host.host, b.peerId, b.host.listenAddress).stream.get(5, TimeUnit.SECONDS).close()
 
         waitFor("no timer left") { eventThread.queue.isEmpty() }
-        eventThread.shutdownNow()
     }
 
     @Test
     fun `closing releases every stream and refuses further calls`() {
-        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val eventThread = eventThread()
         val a = Node(executor = eventThread)
         val b = Node()
         a.connect(b)
@@ -465,7 +496,6 @@ class WaggleTest {
         assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(IllegalStateException::class.java)
         // An executor the application passed in is the application's to shut down.
         assertThat(eventThread.isShutdown).isFalse()
-        eventThread.shutdownNow()
     }
 
     @Test
@@ -496,7 +526,7 @@ class WaggleTest {
 
     @Test
     fun `buffers handed to the API can be reused as soon as the call returns`() {
-        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val eventThread = eventThread()
         val a = Node(executor = eventThread)
         val b = Node()
         a.connect(b)
@@ -522,12 +552,11 @@ class WaggleTest {
         assertThat(b.messages[0].objectId).containsExactly(1)
         assertThat(b.messages[0].pieces).containsExactly(2, 3)
         waitFor("a subscribed to the original topic") { b.waggle.subscribers(topic).get(5, TimeUnit.SECONDS) == setOf(a.peerId) }
-        eventThread.shutdownNow()
     }
 
     @Test
     fun `a stream refused before its handshake was handled is never announced`() {
-        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val eventThread = eventThread()
         val a = Node()
         val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 1), eventThread)
         a.connect(b)
@@ -545,14 +574,13 @@ class WaggleTest {
         Thread.sleep(300)
         assertThat(b.subscribedPeers).hasSize(1)
         assertThat(b.unsubscribedPeers).isEmpty()
-        eventThread.shutdownNow()
     }
 
     @Test
     fun `closing stops the event thread Waggle created without waiting for its timers`() {
         // a's reopen timer is due in an hour.
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)))
-        val bEventThread = Executors.newSingleThreadScheduledExecutor()
+        val bEventThread = eventThread()
         val b = Node(WaggleConfig(topicFilter = { false }), bEventThread)
         a.connect(b)
         a.subscribe()
@@ -560,9 +588,7 @@ class WaggleTest {
 
         a.waggle.close()
 
-        // b runs on its own executor, so the only Waggle event thread left is a's.
-        waitFor("a's event thread stopped") { Thread.getAllStackTraces().keys.none { it.name == "waggle-event-thread" } }
-        bEventThread.shutdownNow()
+        waitFor("a's event thread stopped") { a.waggle.executor.isTerminated }
     }
 
     @Test
@@ -579,9 +605,76 @@ class WaggleTest {
             { WaggleConfig(handshakeTimeout = Duration.ZERO) },
             { WaggleConfig(reopenInitialBackoff = Duration.ZERO) },
             { WaggleConfig(reopenInitialBackoff = Duration.ofSeconds(2), reopenMaxBackoff = Duration.ofSeconds(1)) },
-            { WaggleConfig(maxReopenAttempts = -1) }
+            { WaggleConfig(maxReopenAttempts = -1) },
+            // Durations long enough to overflow the backoff maths or Duration.toMillis.
+            { WaggleConfig(handshakeTimeout = Duration.ofDays(2)) },
+            { WaggleConfig(reopenInitialBackoff = Duration.ofDays(2), reopenMaxBackoff = Duration.ofDays(2)) },
+            { WaggleConfig(reopenMaxBackoff = Duration.ofSeconds(Long.MAX_VALUE)) }
         )
         invalid.forEach { assertThat(runCatching(it).exceptionOrNull()).isInstanceOf(IllegalArgumentException::class.java) }
         WaggleConfig(maxFrameSize = 2000, maxQueuedBytesPerConnection = 2000, maxInboundBytesPerConnection = 2000, maxReopenAttempts = 0)
+    }
+
+    @Test
+    fun `a topic filter that throws rejects the subscription and frees its stream slot`() {
+        val bad = "bad-topic".toByteArray()
+        // One inbound stream at a time: a stream left open would block the next subscription.
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)))
+        val b = Node(
+            WaggleConfig(
+                maxInboundStreamsPerConnection = 1,
+                topicFilter = { t ->
+                    check(!t.contentEquals(bad)) { "filter failure" }
+                    true
+                }
+            )
+        )
+        a.connect(b)
+
+        a.subscribe(bad)
+        waitFor("b closed the stream for the bad topic") { a.streamFailures.isNotEmpty() }
+        a.subscribe()
+
+        waitFor("b accepts the next subscription") { b.subscribedPeers.size == 1 }
+    }
+
+    @Test
+    fun `a reopen the executor refuses is reported as final`() {
+        // Runs tasks, but refuses every timer. execute() goes through schedule() with no delay.
+        val refusesTimers = eventThread(
+            object : ScheduledThreadPoolExecutor(1) {
+                override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> =
+                    if (delay > 0) throw RejectedExecutionException("no timers") else super.schedule(command, delay, unit)
+
+                override fun <V> schedule(callable: Callable<V>, delay: Long, unit: TimeUnit): ScheduledFuture<V> =
+                    if (delay > 0) throw RejectedExecutionException("no timers") else super.schedule(callable, delay, unit)
+            }
+        )
+        val a = Node(executor = refusesTimers)
+        val b = Node(WaggleConfig(topicFilter = { false }))
+        a.connect(b)
+        a.subscribe()
+
+        waitFor("a reports the rejection") { a.streamFailures.isNotEmpty() }
+        assertThat(a.streamFailures).containsExactly(false)
+    }
+
+    @Test
+    fun `reopen timers go with their connection and with close`() {
+        val eventThread = eventThread(ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true })
+        // a's reopen timers are due in an hour.
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)), eventThread)
+        val b = Node(WaggleConfig(topicFilter = { false }))
+
+        a.connect(b)
+        a.subscribe()
+        waitFor("a's reopen is pending") { a.streamFailures.size == 1 && eventThread.queue.isNotEmpty() }
+        a.host.host.network.connections.single().close().get(5, TimeUnit.SECONDS)
+        waitFor("the timer went with the connection") { eventThread.queue.isEmpty() }
+
+        a.connect(b)
+        waitFor("a's reopen is pending again") { a.streamFailures.size == 2 && eventThread.queue.isNotEmpty() }
+        a.waggle.close()
+        waitFor("the timer went with close") { eventThread.queue.isEmpty() }
     }
 }

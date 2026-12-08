@@ -80,7 +80,8 @@ const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
 @ExperimentalWaggleApi
 class Waggle private constructor(
     private val config: WaggleConfig,
-    private val executor: ScheduledExecutorService,
+    /** Internal for tests only. */
+    internal val executor: ScheduledExecutorService,
     /** True when we created [executor], and so shut it down on [close]. */
     private val ownsExecutor: Boolean
 ) : ProtocolBinding<Unit>, ConnectionHandler, AutoCloseable {
@@ -123,6 +124,16 @@ class Waggle private constructor(
         val recvStreams = HashMap<WBytes, Stream>()
         val opening = HashSet<WBytes>()
         val reopenAttempts = HashMap<WBytes, Int>()
+
+        /** Pending reopens of streams in [recvStreams], by topic. */
+        val reopenTimers = HashMap<WBytes, ScheduledFuture<*>>()
+
+        /** Cancels every timer of this connection, so none keeps it reachable after it is gone. */
+        fun cancelTimers() {
+            pendingHandshakes.values.forEach { it.cancel(false) }
+            reopenTimers.values.forEach { it.cancel(false) }
+            reopenTimers.clear()
+        }
         var inboundStreams = 0
         var queuedMessages = 0
         var queuedBytes = 0L
@@ -171,7 +182,10 @@ class Waggle private constructor(
         val t = WBytes(topic.copyOf())
         return submit {
             if (subscribedTopics.remove(t) != null) {
-                connections.values.forEach { it.recvStreams.remove(t)?.close() }
+                connections.values.forEach { cs ->
+                    cs.recvStreams.remove(t)?.close()
+                    cs.reopenTimers.remove(t)?.cancel(false)
+                }
             }
         }
     }
@@ -255,12 +269,10 @@ class Waggle private constructor(
             executor.execute {
                 guarded {
                     connections.values.forEach { cs ->
+                        cs.cancelTimers()
                         cs.recvStreams.values.forEach { it.close() }
                         cs.sendStreams.values.forEach { it.stream.close() }
-                        cs.pendingHandshakes.forEach { (stream, timer) ->
-                            timer.cancel(false)
-                            stream.close()
-                        }
+                        cs.pendingHandshakes.keys.forEach { it.close() }
                     }
                     connections.clear()
                     peers.clear()
@@ -461,6 +473,7 @@ class Waggle private constructor(
     private fun connectionClosed(cs: ConnState) {
         val peer = cs.peer
         connections.remove(cs.connection)
+        cs.cancelTimers()
         peer.connections -= cs
         if (peer.connections.isEmpty()) {
             peers.remove(peer.peerId)
@@ -515,15 +528,35 @@ class Waggle private constructor(
 
     private fun reopenRecvStream(cs: ConnState, topic: WBytes, cause: Throwable?) {
         val attempts = cs.reopenAttempts[topic] ?: 0
-        val willRetry = attempts < config.maxReopenAttempts
-        if (willRetry) {
+        // Null when out of attempts, or when the executor refuses the timer: either way no retry.
+        val timer = if (attempts < config.maxReopenAttempts) {
+            schedule(reopenDelay(attempts)) {
+                cs.reopenTimers.remove(topic)
+                if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic)
+            }
+        } else {
+            null
+        }
+        if (timer != null) {
             cs.reopenAttempts[topic] = attempts + 1
-            val delay = (config.reopenInitialBackoff.toMillis() shl attempts.coerceAtMost(20))
-                .coerceAtMost(config.reopenMaxBackoff.toMillis())
-            schedule(Duration.ofMillis(delay)) { if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic) }
+            cs.reopenTimers.put(topic, timer)?.cancel(false)
         }
         // Last, so that nothing a listener does can skip our own bookkeeping.
-        notifyStreamFailed(cs, topic, cause, willRetry)
+        notifyStreamFailed(cs, topic, cause, timer != null)
+    }
+
+    /**
+     * reopenInitialBackoff doubled [attempts] times, capped at reopenMaxBackoff. Saturating: both
+     * are at most a day (see [WaggleConfig]), and we stop doubling once at the cap.
+     */
+    private fun reopenDelay(attempts: Int): Duration {
+        val maxMillis = config.reopenMaxBackoff.toMillis()
+        var millis = config.reopenInitialBackoff.toMillis()
+        repeat(attempts) {
+            if (millis >= maxMillis) return Duration.ofMillis(maxMillis)
+            millis = if (millis > maxMillis / 2) maxMillis else millis * 2
+        }
+        return Duration.ofMillis(millis.coerceAtMost(maxMillis))
     }
 
     private fun notifyStreamFailed(cs: ConnState, topic: WBytes, cause: Throwable?, willRetry: Boolean) {
@@ -547,16 +580,19 @@ class Waggle private constructor(
     private fun remoteSubscribed(handler: SendStreamHandler, topic: WBytes) {
         val stream = handler.stream
         val cs = connState(stream.connection)
+        // The handshake is in: its timeout goes, and from here every path but acceptance closes the
+        // stream, which also frees its slot under maxInboundStreamsPerConnection.
         val wasPending = cs?.pendingHandshakes?.remove(stream)?.also { it.cancel(false) } != null
-        // A stream we refused (over the inbound stream cap, handshake timed out) or whose close is
-        // under way for any other reason is no subscription, even if its handshake was read first.
-        // Its pending handshake entry is gone in the first case, its closeFuture done in the second.
+        // A stream we refused (over the inbound stream cap, handshake timed out) or that has already
+        // closed is no subscription, even if its handshake was read first. Its pending handshake
+        // entry is gone in the first case, its closeFuture done in the second. A close still in
+        // progress is caught by the closeFuture listener below, as an unsubscribe.
         if (cs == null ||
             !wasPending ||
             stream.closeFuture().isDone ||
             topic.array.size > config.maxTopicIdSize ||
             topic in cs.sendStreams ||
-            !config.topicFilter(topic.array.copyOf())
+            !topicAllowed(topic)
         ) {
             logger.debug("Rejecting Waggle subscription from {}", stream.remotePeerId())
             stream.close()
@@ -573,6 +609,14 @@ class Waggle private constructor(
             }
         }
         notifyListeners { it.onSubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
+    }
+
+    /** [WaggleConfig.topicFilter], with a filter that throws taken as a rejection. */
+    private fun topicAllowed(topic: WBytes): Boolean = try {
+        config.topicFilter(topic.array.copyOf())
+    } catch (e: Throwable) {
+        logger.warn("Waggle topic filter failed, rejecting the subscription", e)
+        false
     }
 
     private fun handleReceived(cs: ConnState, topic: WBytes, msg: ObjectPieces) {
