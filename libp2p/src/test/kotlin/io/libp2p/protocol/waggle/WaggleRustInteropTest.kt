@@ -57,8 +57,14 @@ class WaggleRustInteropTest {
         val peerId: PeerId
 
         init {
-            Thread { process.inputStream.bufferedReader().forEachLine { unread += it } }.also { it.isDaemon = true }.start()
-            peerId = PeerId.fromBase58(expect("PEER ").split(" ")[1])
+            try {
+                Thread { process.inputStream.bufferedReader().forEachLine { unread += it } }.also { it.isDaemon = true }.start()
+                peerId = PeerId.fromBase58(expect("PEER ").split(" ")[1])
+            } catch (e: Throwable) {
+                // Not registered for cleanup yet: the constructor has not returned.
+                process.destroyForcibly()
+                throw e
+            }
         }
 
         fun command(line: String) {
@@ -137,8 +143,8 @@ class WaggleRustInteropTest {
                 }
                 protocols { add(waggle) }
             }
+            hosts += host // before start, so cleanup reaches it even if starting fails
             host.start().get(5, TimeUnit.SECONDS)
-            hosts += host
         }
 
         fun subscribe() {
@@ -152,11 +158,22 @@ class WaggleRustInteropTest {
 
     @AfterEach
     fun cleanup() {
-        try {
-            rustPeers.forEach { it.stop() }
-        } finally {
-            waggles.forEach { it.close() }
-            hosts.forEach { it.stop().get(5, TimeUnit.SECONDS) }
+        // Every element is stopped, whatever the others do; the first failure is rethrown at the
+        // end with the rest suppressed.
+        val failures = ArrayList<Throwable>()
+        fun attempt(step: () -> Unit) {
+            try {
+                step()
+            } catch (e: Throwable) {
+                failures += e
+            }
+        }
+        rustPeers.forEach { attempt { it.stop() } }
+        waggles.forEach { attempt { it.close() } }
+        hosts.forEach { attempt { it.stop().get(5, TimeUnit.SECONDS) } }
+        failures.firstOrNull()?.also { first ->
+            failures.drop(1).forEach { first.addSuppressed(it) }
+            throw first
         }
     }
 

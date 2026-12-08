@@ -62,9 +62,9 @@ data class WaggleConfig(
     /** Inbound subscription streams per connection, counted from stream open. */
     val maxInboundStreamsPerConnection: Int = 50,
     val maxTopicIdSize: Int = 1024,
-    /** An inbound stream that has not sent its TopicSubscription after this long is closed. At most a day. */
+    /** An inbound stream that has not sent its TopicSubscription after this long is closed. 1 ms to a day. */
     val handshakeTimeout: Duration = Duration.ofSeconds(5),
-    /** Delay before the first attempt to reopen a subscription stream the remote closed; doubles per attempt. */
+    /** Delay before the first attempt to reopen a subscription stream the remote closed; doubles per attempt. At least 1 ms. */
     val reopenInitialBackoff: Duration = Duration.ofSeconds(1),
     /** At most a day. */
     val reopenMaxBackoff: Duration = Duration.ofSeconds(60),
@@ -84,8 +84,9 @@ data class WaggleConfig(
         require(maxInboundBytesPerConnection >= maxFrameSize) { "maxInboundBytesPerConnection must be at least maxFrameSize" }
         require(maxInboundStreamsPerConnection > 0) { "maxInboundStreamsPerConnection must be positive" }
         require(maxTopicIdSize > 0) { "maxTopicIdSize must be positive" }
-        require(handshakeTimeout > Duration.ZERO && handshakeTimeout <= MAX_DURATION) { "handshakeTimeout must be positive and at most a day" }
-        require(reopenInitialBackoff > Duration.ZERO) { "reopenInitialBackoff must be positive" }
+        // Whole milliseconds: both are used as such, and less than one would round to no delay at all.
+        require(handshakeTimeout >= MIN_DURATION && handshakeTimeout <= MAX_DURATION) { "handshakeTimeout must be between 1 ms and a day" }
+        require(reopenInitialBackoff >= MIN_DURATION) { "reopenInitialBackoff must be at least 1 ms" }
         require(reopenMaxBackoff >= reopenInitialBackoff && reopenMaxBackoff <= MAX_DURATION) {
             "reopenMaxBackoff must be at least reopenInitialBackoff and at most a day"
         }
@@ -95,6 +96,7 @@ data class WaggleConfig(
     private companion object {
         /** Upper bound of the durations: keeps the backoff maths and Duration.toMillis far from overflowing. */
         val MAX_DURATION: Duration = Duration.ofDays(1)
+        val MIN_DURATION: Duration = Duration.ofMillis(1)
     }
 }
 
