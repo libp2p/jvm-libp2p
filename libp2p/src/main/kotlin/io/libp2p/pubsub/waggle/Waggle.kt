@@ -21,11 +21,15 @@ import io.netty.handler.codec.protobuf.ProtobufVarint32LengthFieldPrepender
 import org.slf4j.LoggerFactory
 import waggle.pb.WaggleRpc.ObjectPieces
 import waggle.pb.WaggleRpc.TopicSubscription
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
 
@@ -57,12 +61,19 @@ const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
  *
  * All state lives on a single event thread; handlers and listeners are called on it.
  */
-class Waggle @JvmOverloads constructor(
-    private val config: WaggleConfig = WaggleConfig(),
-    private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "waggle-event-thread").also { it.isDaemon = true }
-    }
-) : ProtocolBinding<Unit>, ConnectionHandler {
+class Waggle private constructor(
+    private val config: WaggleConfig,
+    private val executor: ScheduledExecutorService,
+    /** True when we created [executor], and so shut it down on [close]. */
+    private val ownsExecutor: Boolean
+) : ProtocolBinding<Unit>, ConnectionHandler, AutoCloseable {
+
+    /** Runs on its own event thread, which [close] shuts down. */
+    @JvmOverloads
+    constructor(config: WaggleConfig = WaggleConfig()) : this(config, defaultExecutor(), true)
+
+    /** Runs on [executor], which has to be single threaded. [close] leaves it running. */
+    constructor(config: WaggleConfig, executor: ScheduledExecutorService) : this(config, executor, false)
 
     private val logger = LoggerFactory.getLogger(Waggle::class.java)
 
@@ -88,6 +99,9 @@ class Waggle @JvmOverloads constructor(
         /** Streams the remote opened, by topic: we write ObjectPieces to them. */
         val sendStreams = HashMap<WBytes, SendStreamHandler>()
 
+        /** Streams the remote opened that have not sent their TopicSubscription yet, with their timeout. */
+        val pendingHandshakes = HashMap<Stream, ScheduledFuture<*>>()
+
         /** Streams we opened, by topic: we read ObjectPieces from them. Only on the peer's primary connection. */
         val recvStreams = HashMap<WBytes, Stream>()
         val opening = HashSet<WBytes>()
@@ -96,6 +110,9 @@ class Waggle @JvmOverloads constructor(
         var queuedMessages = 0
         var queuedBytes = 0L
     }
+
+    /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
+    private val closed = AtomicBoolean(false)
 
     // Everything below is confined to the event thread.
     private val subscribedTopics = HashMap<WBytes, WaggleTopicHandler>()
@@ -179,7 +196,7 @@ class Waggle @JvmOverloads constructor(
                     sendStream.stream.close()
                 }
             }
-        }.whenComplete { _, error -> if (error != null) written.completeExceptionally(error.cause ?: error) }
+        }.whenComplete { _, error -> if (error != null) written.completeExceptionally(error) }
         return written
     }
 
@@ -189,16 +206,50 @@ class Waggle @JvmOverloads constructor(
         peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet()
     }
 
+    /**
+     * Closes every Waggle stream and drops all state. The streams close asynchronously; API calls
+     * made after this fail with [IllegalStateException]. Shuts down the event thread if this
+     * instance created it, never an executor the application passed in. Idempotent.
+     *
+     * The instance stays registered on its Host, if it was: inbound Waggle streams are then closed
+     * as they arrive.
+     */
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        try {
+            executor.execute {
+                guarded {
+                    connections.values.forEach { cs ->
+                        cs.recvStreams.values.forEach { it.close() }
+                        cs.sendStreams.values.forEach { it.stream.close() }
+                        cs.pendingHandshakes.forEach { (stream, timer) ->
+                            timer.cancel(false)
+                            stream.close()
+                        }
+                    }
+                    connections.clear()
+                    peers.clear()
+                    subscribedTopics.clear()
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            logger.debug("Waggle event thread already shut down, state not released", e)
+        }
+        if (ownsExecutor) executor.shutdown()
+    }
+
     // ---- libp2p wiring ------------------------------------------------------------------------
 
     override fun handleConnection(conn: Connection) {
+        // Never throws: the Host calls every protocol's handler in turn, and a throw here would
+        // fail the connection for all of them.
         onEventThread { connState(conn) }
     }
 
     /** Responder side: the remote opened a stream to subscribe to one of our topics. */
     override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
         val stream = ch as Stream
-        if (stream.isInitiator) {
+        if (stream.isInitiator || closed.get()) {
             // Our own streams are created through SubscribeBinding, never through this binding.
             stream.close()
             return CompletableFuture.completedFuture(Unit)
@@ -209,27 +260,27 @@ class Waggle @JvmOverloads constructor(
         stream.pushHandler(ProtobufEncoder())
         val handler = SendStreamHandler(stream)
         stream.pushHandler(handler)
-        onEventThread {
+        onEventThread(ifClosed = { stream.close() }) {
             // Counted from stream open, so half-open streams cannot exceed the cap.
             val cs = connState(stream.connection) ?: return@onEventThread
             cs.inboundStreams++
-            stream.closeFuture().thenRun { onEventThread { cs.inboundStreams-- } }
             if (cs.inboundStreams > config.maxInboundStreamsPerConnection) {
                 logger.debug("Too many inbound Waggle streams from {}", cs.peer.peerId)
                 stream.close()
-            }
-            executor.schedule(
-                {
-                    guarded {
-                        if (cs.sendStreams.values.none { it === handler } && !stream.closeFuture().isDone) {
-                            logger.debug("No Waggle handshake from {} in time", cs.peer.peerId)
-                            stream.close()
-                        }
+            } else {
+                schedule(config.handshakeTimeout) {
+                    if (cs.pendingHandshakes.remove(stream) != null) {
+                        logger.debug("No Waggle handshake from {} in time", cs.peer.peerId)
+                        stream.close()
                     }
-                },
-                config.handshakeTimeout.toMillis(),
-                TimeUnit.MILLISECONDS
-            )
+                }?.also { cs.pendingHandshakes[stream] = it }
+            }
+            stream.closeFuture().thenRun {
+                onEventThread {
+                    cs.inboundStreams--
+                    cs.pendingHandshakes.remove(stream)?.cancel(false)
+                }
+            }
         }
         return CompletableFuture.completedFuture(Unit)
     }
@@ -272,7 +323,7 @@ class Waggle @JvmOverloads constructor(
             }
             subscribed = true
             val topic = WBytes(msg.topicID.toByteArray())
-            onEventThread { remoteSubscribed(this, topic) }
+            onEventThread(ifClosed = { stream.close() }) { remoteSubscribed(this, topic) }
         }
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -361,7 +412,7 @@ class Waggle @JvmOverloads constructor(
         if (topic in cs.recvStreams || !cs.opening.add(topic)) return
         cs.connection.muxerSession().createStream(SubscribeBinding(topic)).controller
             .whenComplete { stream, error ->
-                onEventThread {
+                onEventThread(ifClosed = { stream?.close() }) {
                     cs.opening -= topic
                     when {
                         error != null -> {
@@ -395,15 +446,22 @@ class Waggle @JvmOverloads constructor(
         cs.reopenAttempts[topic] = attempts + 1
         val delay = (config.reopenInitialBackoff.toMillis() shl attempts.coerceAtMost(20))
             .coerceAtMost(config.reopenMaxBackoff.toMillis())
-        executor.schedule(
-            { guarded { if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic) } },
-            delay,
-            TimeUnit.MILLISECONDS
-        )
+        schedule(Duration.ofMillis(delay)) { if (wantsRecvStream(cs, topic)) openRecvStream(cs, topic) }
     }
 
     private fun notifyStreamFailed(cs: ConnState, topic: WBytes, cause: Throwable?, willRetry: Boolean) {
-        listeners.forEach { it.onStreamFailed(cs.peer.peerId, cs.connection, topic.array, cause, willRetry) }
+        notifyListeners { it.onStreamFailed(cs.peer.peerId, cs.connection, topic.array.copyOf(), cause, willRetry) }
+    }
+
+    /** Calls every listener, each on its own: one that throws neither stops the others nor our own work. */
+    private fun notifyListeners(call: (WaggleEventListener) -> Unit) {
+        listeners.forEach { listener ->
+            try {
+                call(listener)
+            } catch (e: Exception) {
+                logger.warn("Waggle event listener failed", e)
+            }
+        }
     }
 
     private fun remoteSubscribed(handler: SendStreamHandler, topic: WBytes) {
@@ -412,23 +470,24 @@ class Waggle @JvmOverloads constructor(
         if (cs == null ||
             topic.array.size > config.maxTopicIdSize ||
             topic in cs.sendStreams ||
-            !config.topicFilter(topic.array)
+            !config.topicFilter(topic.array.copyOf())
         ) {
             logger.debug("Rejecting Waggle subscription from {}", stream.remotePeerId())
             stream.close()
             return
         }
+        cs.pendingHandshakes.remove(stream)?.cancel(false)
         val peer = cs.peer
         cs.sendStreams[topic] = handler
         stream.closeFuture().thenRun {
             onEventThread {
                 if (cs.sendStreams[topic] === handler) {
                     cs.sendStreams.remove(topic)
-                    listeners.forEach { it.onUnsubscribed(peer.peerId, cs.connection, topic.array) }
+                    notifyListeners { it.onUnsubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
                 }
             }
         }
-        listeners.forEach { it.onSubscribed(peer.peerId, cs.connection, topic.array) }
+        notifyListeners { it.onSubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
     }
 
     private fun handleReceived(conn: Connection, topic: WBytes, msg: ObjectPieces) {
@@ -444,11 +503,51 @@ class Waggle @JvmOverloads constructor(
         )
     }
 
-    private fun <T> submit(block: () -> T): CompletableFuture<T> = CompletableFuture.supplyAsync(block, executor)
+    /**
+     * Runs [block] on the event thread. The future completes with its result, or with the exception
+     * it threw, unwrapped.
+     */
+    private fun <T> submit(block: () -> T): CompletableFuture<T> {
+        val result = CompletableFuture<T>()
+        val closedException = { IllegalStateException("Waggle is closed") }
+        try {
+            executor.execute {
+                if (closed.get()) {
+                    result.completeExceptionally(closedException())
+                } else {
+                    try {
+                        result.complete(block())
+                    } catch (e: Throwable) {
+                        result.completeExceptionally(e)
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            result.completeExceptionally(if (closed.get()) closedException() else e)
+        }
+        return result
+    }
 
-    /** Runs [block] on the event thread. A failure is logged, never silently dropped. */
-    private fun onEventThread(block: () -> Unit) {
-        executor.execute { guarded(block) }
+    /**
+     * Runs [block] on the event thread. A failure is logged, never silently dropped. Never throws:
+     * this is called from Netty and from the Host's connection setup. Once we are closed, or when
+     * the executor refuses the task, [ifClosed] runs instead, on the calling thread or the event thread.
+     */
+    private fun onEventThread(ifClosed: () -> Unit = {}, block: () -> Unit) {
+        try {
+            executor.execute { if (closed.get()) guarded(ifClosed) else guarded(block) }
+        } catch (e: RejectedExecutionException) {
+            if (!closed.get()) logger.warn("Waggle event thread refused a task: was its executor shut down?", e)
+            guarded(ifClosed)
+        }
+    }
+
+    /** Runs [block] on the event thread after [delay]. Null when the executor refuses it. */
+    private fun schedule(delay: Duration, block: () -> Unit): ScheduledFuture<*>? = try {
+        executor.schedule({ if (!closed.get()) guarded(block) }, delay.toMillis(), TimeUnit.MILLISECONDS)
+    } catch (e: RejectedExecutionException) {
+        if (!closed.get()) logger.warn("Waggle event thread refused a task: was its executor shut down?", e)
+        null
     }
 
     private fun guarded(block: () -> Unit) {
@@ -459,3 +558,8 @@ class Waggle @JvmOverloads constructor(
         }
     }
 }
+
+/** One daemon thread. Cancelled timers leave its queue at once instead of when they would have fired. */
+private fun defaultExecutor(): ScheduledExecutorService =
+    ScheduledThreadPoolExecutor(1) { r -> Thread(r, "waggle-event-thread").also { it.isDaemon = true } }
+        .apply { removeOnCancelPolicy = true }
