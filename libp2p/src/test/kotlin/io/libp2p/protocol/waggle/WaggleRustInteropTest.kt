@@ -152,9 +152,12 @@ class WaggleRustInteropTest {
 
     @AfterEach
     fun cleanup() {
-        rustPeers.forEach { it.stop() }
-        waggles.forEach { it.close() }
-        hosts.forEach { it.stop().get(5, TimeUnit.SECONDS) }
+        try {
+            rustPeers.forEach { it.stop() }
+        } finally {
+            waggles.forEach { it.close() }
+            hosts.forEach { it.stop().get(5, TimeUnit.SECONDS) }
+        }
     }
 
     private val waggles = CopyOnWriteArrayList<Waggle>()
