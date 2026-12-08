@@ -231,8 +231,9 @@ open class GossipRouter(
 
     private fun isBackOffFlood(peer: PeerHandler, topic: Topic): Boolean {
         val expire = backoffExpireTimes[peer.peerId to topic] ?: return false
-        // the backoff expires pruneBackoff after the PRUNE, so the GRAFT floods while it comes
-        // within graftFloodThreshold of that PRUNE
+        // Assumes the backoff lasts pruneBackoff, as in go-libp2p-pubsub: the GRAFT floods while it
+        // comes within graftFloodThreshold of the PRUNE. A backoff of another length (e.g. one the
+        // peer asked for) shifts that window.
         return currentTimeSupplier() < expire - params.pruneBackoff.toMillis() + params.graftFloodThreshold.toMillis()
     }
 

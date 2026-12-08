@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import pubsub.pb.Rpc
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
@@ -539,6 +540,7 @@ class GossipV1_1Tests : GossipTestsBase() {
             )
         ).build()
         test.mockRouter.sendToSingle(pruneMsg)
+        test.fuzz.timeController.addTime(1.seconds)
 
         val graftMsg = Rpc.RPC.newBuilder().setControl(
             Rpc.ControlMessage.newBuilder().addGraft(
@@ -549,16 +551,25 @@ class GossipV1_1Tests : GossipTestsBase() {
         val peerScores = test.gossipRouter.score.testPeerScores.values.first()
         assertEquals(0.0, peerScores.behaviorPenalty)
 
-        // a GRAFT right after the PRUNE comes within graftFloodThreshold: backoff and flood penalties
-        test.mockRouter.sendToSingle(graftMsg)
-        test.fuzz.timeController.addTime(1.seconds)
+        // sends a GRAFT [wait] after the previous send (or after the PRUNE for the first one)
+        fun graftAfter(wait: Duration) {
+            test.fuzz.timeController.addTime(wait - 1.seconds)
+            test.mockRouter.sendToSingle(graftMsg)
+            test.fuzz.timeController.addTime(1.seconds)
+        }
+
+        // just inside graftFloodThreshold of the PRUNE: backoff and flood penalties
+        graftAfter(params.graftFloodThreshold - 1.seconds)
         assertEquals(2.0, peerScores.behaviorPenalty)
 
-        // the early GRAFT refreshed the backoff; a GRAFT past graftFloodThreshold gets the backoff penalty only
-        test.fuzz.timeController.addTime(params.graftFloodThreshold + 1.seconds)
-        test.mockRouter.sendToSingle(graftMsg)
-        test.fuzz.timeController.addTime(1.seconds)
-        assertEquals(3.0, peerScores.behaviorPenalty)
+        // the GRAFT above refreshed the backoff, so this one is past graftFloodThreshold of the
+        // PRUNE but within graftFloodThreshold of the refresh: backoff and flood penalties
+        graftAfter(params.graftFloodThreshold - 1.seconds)
+        assertEquals(4.0, peerScores.behaviorPenalty)
+
+        // exactly graftFloodThreshold after the refresh: backoff penalty only
+        graftAfter(params.graftFloodThreshold)
+        assertEquals(5.0, peerScores.behaviorPenalty)
     }
 
     @Test
