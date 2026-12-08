@@ -1,3 +1,6 @@
+@file:Suppress("OPT_IN_IS_NOT_ENABLED") // OptIn is itself experimental in Kotlin 1.6
+@file:OptIn(ExperimentalWaggleApi::class)
+
 package io.libp2p.pubsub.waggle
 
 import io.libp2p.core.Connection

@@ -33,14 +33,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+@ExperimentalWaggleApi
 const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
 
 /**
  * Transport for the Waggle pubsub protocol (libp2p/specs#732, r1 draft).
  *
- * Experimental: the spec is a working draft and this API will change with it. Nothing here is
- * active unless an application creates an instance and registers it on a Host with
- * `protocols { +waggle }`.
+ * Experimental: the spec is a working draft and this API will change with it. Kotlin callers have
+ * to opt in with [ExperimentalWaggleApi]; Java callers get no such check. Nothing here is active
+ * unless an application creates an instance and registers it on a Host with `protocols { +waggle }`.
  *
  * This is the wire only. Waggle never interprets object ids, metadata or pieces, and this class
  * neither caches nor forwards anything: what to send to whom is the application's decision, made
@@ -55,14 +56,25 @@ const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
  * We subscribe on one connection per peer (the primary; another takes over when it closes) and
  * accept subscriptions on any connection.
  *
- * Flow control: a message counts against its connection's budget (messages and bytes) from the
- * moment it is handed to the stream until the write completes; over budget, sends fail fast. This
- * bounds memory wherever the stream reports real write progress. Yamux and Mplex streams in
- * jvm-libp2p complete writes as soon as the muxer has buffered them, so there the muxer's own
- * buffer limit (which closes the connection when exceeded) is the effective bound.
+ * Outbound flow control: a message counts against its connection's budget (messages and bytes)
+ * from the moment it is handed to the stream until its write completes; over budget, sends fail
+ * fast. When a write completes depends on the transport, and so does what the budget bounds:
+ * - QUIC: once QUIC has taken the data into the stream's flow-control window. A peer that reads
+ *   slowly holds writes back, so the budget bounds memory.
+ * - Mplex: as soon as the frame is queued on the connection. Mplex does not bound that queue, so
+ *   the budget bounds nothing: what a slow peer does not read piles up on the connection.
+ * - Yamux: as soon as the frame is sent within the stream's window or held in Yamux's send
+ *   buffer. That buffer is bounded per connection (10 MiB by default, summed across all streams).
+ *   A write that overflows it gets the stream doing that write reset, whichever stream that is:
+ *   it may be another protocol's, such as gossipsub's. The connection stays open.
+ *
+ * Inbound flow control: messages read from a connection and not yet handled count against its
+ * inbound budget. Over budget, the subscription stream the next message came on is closed and
+ * reopened after a backoff (see [WaggleConfig.maxInboundMessagesPerConnection]).
  *
  * All state lives on a single event thread; handlers and listeners are called on it.
  */
+@ExperimentalWaggleApi
 class Waggle private constructor(
     private val config: WaggleConfig,
     private val executor: ScheduledExecutorService,
