@@ -52,15 +52,18 @@ open class YamuxHandler(
 
         fun handleFrameRead(msg: YamuxFrame) {
             handleOpenFlags(msg)
-            when (msg.type) {
-                YamuxType.DATA -> handleDataRead(msg)
-                YamuxType.WINDOW_UPDATE -> handleWindowUpdate(msg)
-                else -> {
-                    /* ignore */
+            try {
+                when (msg.type) {
+                    YamuxType.DATA -> handleDataRead(msg)
+                    YamuxType.WINDOW_UPDATE -> handleWindowUpdate(msg)
+                    else -> {
+                        /* ignore */
+                    }
                 }
+            } finally {
+                // FIN and RST apply after the data of the same frame, even if that data is rejected
+                handleCloseFlags(msg)
             }
-            // FIN and RST apply after the data of the same frame
-            handleCloseFlags(msg)
         }
 
         private fun handleDataRead(msg: YamuxFrame) {

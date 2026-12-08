@@ -1,5 +1,6 @@
 package io.libp2p.mux.yamux
 
+import io.libp2p.core.ConnectionClosedException
 import io.libp2p.core.Libp2pException
 import io.libp2p.core.StreamHandler
 import io.libp2p.core.multistream.MultistreamProtocolV1
@@ -527,6 +528,35 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
 
         assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
         assertThat(handler.exceptions).isEmpty()
+
+        // the ACK freed the only unacknowledged outbound slot, so a full backlog of new streams still opens
+        repeat(ackBacklogLimit) { openStreamLocal() }
+    }
+
+    @Test
+    fun `RST flag resets the stream even if the data of the same frame is rejected`() {
+        val streamId = openStreamRemote()
+        val handler = childHandlers.last()
+
+        ech.writeInbound(
+            YamuxFrame(streamId.toMuxId(), YamuxType.DATA, YamuxFlag.FIN.asSet, 0, null)
+        )
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+
+        // data after FIN is rejected, but the RST on the same frame must still reset the stream
+        val data = "42".fromHex()
+        assertThrows<ConnectionClosedException> {
+            ech.writeInbound(
+                YamuxFrame(
+                    streamId.toMuxId(),
+                    YamuxType.DATA,
+                    YamuxFlag.RST.asSet,
+                    data.size.toLong(),
+                    data.toByteBuf(allocateBuf())
+                )
+            )
+        }
+        assertThat(handler.isHandlerRemoved).isTrue()
     }
 
     companion object {
