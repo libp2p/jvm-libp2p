@@ -19,8 +19,10 @@ interface WaggleEventListener {
     fun onUnsubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {}
 
     /**
-     * Our subscription stream for [topic] could not be opened ([cause] is set; typically the peer
-     * does not speak Waggle; never retried) or was closed by the remote ([cause] is null).
+     * Our subscription stream for [topic] is gone:
+     * - it could not be opened ([cause] is set; typically the peer does not speak Waggle; never retried),
+     * - the remote closed it ([cause] is null), or
+     * - we closed it because the connection's inbound queue was full ([cause] is an [InboundQueueFullException]).
      * @param willRetry the stream will be reopened after a backoff
      */
     fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {}
@@ -33,6 +35,13 @@ data class WaggleConfig(
     val maxQueuedMessagesPerConnection: Int = 5000,
     /** Bytes handed to a connection and not yet written, across all its topics. */
     val maxQueuedBytesPerConnection: Long = 4L * 1024 * 1024,
+    /**
+     * Messages read from a connection and not yet handled by their [WaggleTopicHandler]. One more
+     * and we close the subscription stream it came on, drop it, and reopen the stream after a backoff.
+     */
+    val maxInboundMessagesPerConnection: Int = 5000,
+    /** Bytes of the messages counted by [maxInboundMessagesPerConnection]. */
+    val maxInboundBytesPerConnection: Long = 16L * 1024 * 1024,
     /** Inbound subscription streams per connection, counted from stream open. */
     val maxInboundStreamsPerConnection: Int = 50,
     val maxTopicIdSize: Int = 1024,
@@ -49,6 +58,9 @@ data class WaggleConfig(
 
 /** The peer holds no subscription to the topic with us. */
 class PeerNotSubscribedException : RuntimeException("the peer is not subscribed to the topic")
+
+/** The connection's inbound queue is full: we closed the subscription stream the next message came on. */
+class InboundQueueFullException : RuntimeException("the connection's inbound queue is full")
 
 /** The connection's outbound queue is full; the message was not queued. */
 class QueueFullException : RuntimeException("the connection's outbound queue is full")
