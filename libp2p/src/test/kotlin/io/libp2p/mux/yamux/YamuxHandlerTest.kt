@@ -12,13 +12,17 @@ import io.libp2p.mux.MuxHandlerAbstractTest
 import io.libp2p.mux.MuxHandlerAbstractTest.AbstractTestMuxFrame.Flag.*
 import io.libp2p.tools.readAllBytesAndRelease
 import io.netty.buffer.ByteBuf
+import io.netty.channel.ChannelDuplexHandler
 import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelPromise
+import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import java.nio.channels.ClosedChannelException
 
 class YamuxHandlerTest : MuxHandlerAbstractTest() {
 
@@ -446,6 +450,55 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         val goAway = readYamuxFrameOrThrow()
         assertThat(goAway.type).isEqualTo(YamuxType.GO_AWAY)
         assertThat(goAway.id.id).isEqualTo(YamuxId.SESSION_STREAM_ID)
+        assertThat(goAway.length).isEqualTo(0x1L)
+        assertThat(ech.isOpen).isFalse()
+        assertThat((multistreamHandler as YamuxHandler).goAwayPromise).isCompletedWithValue(0x1L)
+    }
+
+    @Test
+    fun `protocol error keeps the channel open until the go away frame is written`() {
+        // Holds outbound writes like a congested socket or an upstream security handler would,
+        // and fails whatever is still pending when the channel closes
+        val heldWrites = object : ChannelDuplexHandler() {
+            val pending = ArrayDeque<Pair<Any, ChannelPromise>>()
+
+            override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+                pending += msg to promise
+            }
+
+            override fun close(ctx: ChannelHandlerContext, promise: ChannelPromise) {
+                pending.forEach { (msg, p) ->
+                    ReferenceCountUtil.release(msg)
+                    p.tryFailure(ClosedChannelException())
+                }
+                pending.clear()
+                ctx.close(promise)
+            }
+
+            fun release(ctx: ChannelHandlerContext) {
+                pending.forEach { (msg, p) -> ctx.write(msg, p) }
+                pending.clear()
+                ctx.flush()
+            }
+        }
+        ech.pipeline().addFirst("heldWrites", heldWrites)
+        val heldWritesCtx = ech.pipeline().context(heldWrites)
+
+        openStreamLocal()
+        heldWrites.release(heldWritesCtx)
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+        }
+
+        // the go away frame is still queued, so the connection must not be closed yet
+        assertThat(ech.isOpen).isTrue()
+
+        heldWrites.release(heldWritesCtx)
+
+        val goAway = readYamuxFrameOrThrow()
+        assertThat(goAway.type).isEqualTo(YamuxType.GO_AWAY)
         assertThat(goAway.length).isEqualTo(0x1L)
         assertThat(ech.isOpen).isFalse()
     }

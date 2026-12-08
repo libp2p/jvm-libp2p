@@ -12,6 +12,7 @@ import io.libp2p.etc.util.netty.mux.MuxChannel
 import io.libp2p.etc.util.netty.mux.MuxId
 import io.libp2p.mux.*
 import io.netty.buffer.ByteBuf
+import io.netty.channel.ChannelFutureListener
 import io.netty.channel.ChannelHandlerContext
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -184,8 +185,8 @@ open class YamuxHandler(
     private val streamHandlers: MutableMap<MuxId, YamuxStreamHandler> = ConcurrentHashMap()
 
     /**
-     * Would contain GoAway error code when received, or would be completed with [ConnectionClosedException]
-     * when the connection closed without GoAway message
+     * Would contain GoAway error code when received (or when we send one because of a protocol error),
+     * or would be completed with [ConnectionClosedException] when the connection closed without GoAway message
      */
     val goAwayPromise = CompletableFuture<Long>()
 
@@ -236,10 +237,11 @@ open class YamuxHandler(
 
     private fun closeConnectionWithProtocolError() {
         val ctx = getChannelHandlerContext()
-        writeAndFlushFrame(
+        goAwayPromise.complete(GO_AWAY_PROTOCOL_ERROR)
+        // Close once the frame is written: closing right away can fail a write that is still buffered
+        ctx.writeAndFlush(
             YamuxFrame(YamuxId.sessionId(ctx.channel().id()), YamuxType.GO_AWAY, YamuxFlag.NONE, GO_AWAY_PROTOCOL_ERROR)
-        )
-        abruptlyCloseConnection()
+        ).addListener(ChannelFutureListener.CLOSE)
     }
 
     private fun validateSynRemoteMuxId(id: MuxId) {
