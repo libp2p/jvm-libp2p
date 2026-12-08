@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class WaggleTest {
@@ -25,11 +26,15 @@ class WaggleTest {
 
     private class Message(val peer: PeerId, val objectId: ByteArray, val metadata: ByteArray?, val pieces: ByteArray?)
 
+    private val waggles = CopyOnWriteArrayList<Waggle>()
+
     private inner class Node(
         config: WaggleConfig = WaggleConfig(),
-        executor: ScheduledExecutorService? = null
+        executor: ScheduledExecutorService? = null,
+        /** Registered before the recording listener below. */
+        firstListener: WaggleEventListener? = null
     ) {
-        val waggle = if (executor == null) Waggle(config) else Waggle(config, executor)
+        val waggle = (if (executor == null) Waggle(config) else Waggle(config, executor)).also { waggles += it }
         val messages = CopyOnWriteArrayList<Message>()
         val subscribedPeers = CopyOnWriteArrayList<PeerId>()
         val unsubscribedPeers = CopyOnWriteArrayList<PeerId>()
@@ -39,6 +44,7 @@ class WaggleTest {
         val host: TestHost
 
         init {
+            firstListener?.also { waggle.addListener(it) }
             waggle.addListener(object : WaggleEventListener {
                 override fun onSubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {
                     subscribedPeers += peer
@@ -90,6 +96,7 @@ class WaggleTest {
 
     @AfterEach
     fun cleanup() {
+        waggles.forEach { it.close() }
         hostFactory.shutdown()
     }
 
@@ -355,6 +362,88 @@ class WaggleTest {
         waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
         a.send(b, 2, null, byteArrayOf(2))
         waitFor("b got the frame") { b.messages.size == 1 }
+        eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `an executor that refuses tasks does not break connection setup`() {
+        // The Host calls every protocol's connection handler in turn; a throw would fail them all.
+        val shutDown = Executors.newSingleThreadScheduledExecutor().also { it.shutdown() }
+        val a = Node(executor = shutDown)
+        val b = Node()
+
+        a.connect(b)
+
+        waitFor("b sees the connection") { b.host.host.network.connections.size == 1 }
+    }
+
+    @Test
+    fun `a throwing listener neither stops the others nor the reopen and cannot corrupt the topic`() {
+        // Scribbles over the topic it is given, then throws.
+        val vandal = object : WaggleEventListener {
+            override fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {
+                topic.fill(0)
+                throw IllegalStateException("listener failure")
+            }
+        }
+        var accept = false
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)), firstListener = vandal)
+        val b = Node(
+            WaggleConfig(
+                topicFilter = { t ->
+                    val ok = accept
+                    t.fill(0)
+                    ok
+                }
+            )
+        )
+        a.connect(b)
+        a.subscribe()
+
+        waitFor("the recording listener saw the rejection") { a.streamFailures.isNotEmpty() }
+        accept = true
+        waitFor("subscription after retry") { b.subscribedPeers.size == 1 }
+        assertThat(b.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)).containsExactly(a.peerId)
+        b.send(a, 4, null, byteArrayOf(4))
+        waitFor("delivery on the reopened stream") { a.messages.size == 1 }
+    }
+
+    @Test
+    fun `handshake timers do not outlive their stream`() {
+        val eventThread = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+        val a = Node()
+        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofHours(1)), eventThread)
+        a.connect(b)
+
+        // One stream completes its handshake, another closes before sending one.
+        a.subscribe()
+        waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
+        val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch) }
+        silent.dial(a.host.host, b.peerId, b.host.listenAddress).stream.get(5, TimeUnit.SECONDS).close()
+
+        waitFor("no timer left") { eventThread.queue.isEmpty() }
+        eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `closing releases every stream and refuses further calls`() {
+        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        a.waggle.close()
+        a.waggle.close()
+
+        // Both directions end: a's subscription with b and b's with a.
+        waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
+        waitFor("b's subscription stream closed") { b.streamFailures.isNotEmpty() }
+        assertThat(runCatching { a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+            .isInstanceOf(IllegalStateException::class.java)
+        assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(IllegalStateException::class.java)
+        // An executor the application passed in is the application's to shut down.
+        assertThat(eventThread.isShutdown).isFalse()
         eventThread.shutdownNow()
     }
 }
