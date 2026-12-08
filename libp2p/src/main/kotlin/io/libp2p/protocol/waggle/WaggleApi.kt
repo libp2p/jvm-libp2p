@@ -70,7 +70,24 @@ data class WaggleConfig(
     val maxReopenAttempts: Int = 5,
     /** Inbound subscriptions to topics this rejects are closed. Called on the event thread. */
     val topicFilter: (ByteArray) -> Boolean = { true }
-)
+) {
+    init {
+        require(maxFrameSize > 0) { "maxFrameSize must be positive" }
+        require(maxQueuedMessagesPerConnection > 0) { "maxQueuedMessagesPerConnection must be positive" }
+        // A smaller budget would refuse every frame between the two sizes, for good.
+        require(maxQueuedBytesPerConnection >= maxFrameSize) { "maxQueuedBytesPerConnection must be at least maxFrameSize" }
+        require(maxInboundMessagesPerConnection > 0) { "maxInboundMessagesPerConnection must be positive" }
+        // A smaller budget would overflow on every frame between the two sizes, and the stream would
+        // be given up on after maxReopenAttempts.
+        require(maxInboundBytesPerConnection >= maxFrameSize) { "maxInboundBytesPerConnection must be at least maxFrameSize" }
+        require(maxInboundStreamsPerConnection > 0) { "maxInboundStreamsPerConnection must be positive" }
+        require(maxTopicIdSize > 0) { "maxTopicIdSize must be positive" }
+        require(!handshakeTimeout.isNegative && !handshakeTimeout.isZero) { "handshakeTimeout must be positive" }
+        require(!reopenInitialBackoff.isNegative && !reopenInitialBackoff.isZero) { "reopenInitialBackoff must be positive" }
+        require(reopenMaxBackoff >= reopenInitialBackoff) { "reopenMaxBackoff must be at least reopenInitialBackoff" }
+        require(maxReopenAttempts >= 0) { "maxReopenAttempts must not be negative" }
+    }
+}
 
 /** The peer holds no subscription to the topic with us. */
 @ExperimentalWaggleApi

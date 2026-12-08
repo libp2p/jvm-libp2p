@@ -330,16 +330,27 @@ class WaggleTest {
 
     @Test
     fun `a full connection queue refuses the send`() {
-        // A one-byte budget admits nothing: every send is refused before it reaches the stream.
-        val a = Node(WaggleConfig(maxQueuedBytesPerConnection = 1))
+        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
         val b = Node()
         a.connect(b)
         subscribeBoth(a, b)
 
-        assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(QueueFullException::class.java)
+        // Both sends run back to back on a's event thread, before the first write can release its
+        // slot: that release is queued on the event thread too, behind the second send.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+        val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, byteArrayOf(2))
+        release.countDown()
 
+        first.get(5, TimeUnit.SECONDS)
+        assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+            .isInstanceOf(QueueFullException::class.java)
+        waitFor("the first message arrives") { b.messages.size == 1 }
         Thread.sleep(200)
-        assertThat(b.messages).isEmpty()
+        assertThat(b.messages.map { it.objectId[0] }).containsExactly(1)
+        eventThread.shutdownNow()
     }
 
     @Test
@@ -392,7 +403,8 @@ class WaggleTest {
         val vandal = object : WaggleEventListener {
             override fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {
                 topic.fill(0)
-                throw IllegalStateException("listener failure")
+                // An Error, not an Exception, as TODO() would throw.
+                throw NotImplementedError("listener failure")
             }
         }
         var accept = false
@@ -480,5 +492,96 @@ class WaggleTest {
         waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
         a.send(b, 42, null, byteArrayOf(1))
         waitFor("delivery on the reopened stream") { b.messages.size == 3 }
+    }
+
+    @Test
+    fun `buffers handed to the API can be reused as soon as the call returns`() {
+        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        b.subscribe()
+        waitFor("a sees b's subscription") { a.subscribedPeers.size == 1 }
+
+        // a's event thread is held, so the calls below only run after the caller scribbled over
+        // its buffers.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val topicBuffer = topic.copyOf()
+        val objectId = byteArrayOf(1)
+        val pieces = byteArrayOf(2, 3)
+        val sent = a.waggle.send(topicBuffer, b.peerId, objectId, null, pieces)
+        val subscribeTopic = topic.copyOf()
+        val subscribed = a.waggle.subscribe(subscribeTopic) { _, _, _, _, _ -> }
+        listOf(topicBuffer, objectId, pieces, subscribeTopic).forEach { it.fill(0) }
+        release.countDown()
+
+        sent.get(5, TimeUnit.SECONDS)
+        subscribed.get(5, TimeUnit.SECONDS)
+        waitFor("b got the frame") { b.messages.size == 1 }
+        assertThat(b.messages[0].objectId).containsExactly(1)
+        assertThat(b.messages[0].pieces).containsExactly(2, 3)
+        waitFor("a subscribed to the original topic") { b.waggle.subscribers(topic).get(5, TimeUnit.SECONDS) == setOf(a.peerId) }
+        eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `a stream refused before its handshake was handled is never announced`() {
+        val eventThread = Executors.newSingleThreadScheduledExecutor()
+        val a = Node()
+        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 1), eventThread)
+        a.connect(b)
+
+        // With b's event thread held, both of a's streams open and send their handshake before b
+        // counts them. b then refuses the second one, but its handshake is already queued.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        a.subscribe()
+        a.subscribe("other-topic".toByteArray())
+        Thread.sleep(500)
+        release.countDown()
+
+        waitFor("b accepts a subscription") { b.subscribedPeers.isNotEmpty() }
+        Thread.sleep(300)
+        assertThat(b.subscribedPeers).hasSize(1)
+        assertThat(b.unsubscribedPeers).isEmpty()
+        eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `closing stops the event thread Waggle created without waiting for its timers`() {
+        // a's reopen timer is due in an hour.
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)))
+        val bEventThread = Executors.newSingleThreadScheduledExecutor()
+        val b = Node(WaggleConfig(topicFilter = { false }), bEventThread)
+        a.connect(b)
+        a.subscribe()
+        waitFor("a's reopen is pending") { a.streamFailures.isNotEmpty() }
+
+        a.waggle.close()
+
+        // b runs on its own executor, so the only Waggle event thread left is a's.
+        waitFor("a's event thread stopped") { Thread.getAllStackTraces().keys.none { it.name == "waggle-event-thread" } }
+        bEventThread.shutdownNow()
+    }
+
+    @Test
+    fun `a config that could not work is refused`() {
+        val invalid = listOf<() -> WaggleConfig>(
+            { WaggleConfig(maxFrameSize = 0) },
+            { WaggleConfig(maxQueuedMessagesPerConnection = 0) },
+            // A frame at the limit would never fit the budget.
+            { WaggleConfig(maxFrameSize = 2000, maxQueuedBytesPerConnection = 1999) },
+            { WaggleConfig(maxInboundMessagesPerConnection = 0) },
+            { WaggleConfig(maxFrameSize = 2000, maxInboundBytesPerConnection = 1999) },
+            { WaggleConfig(maxInboundStreamsPerConnection = 0) },
+            { WaggleConfig(maxTopicIdSize = 0) },
+            { WaggleConfig(handshakeTimeout = Duration.ZERO) },
+            { WaggleConfig(reopenInitialBackoff = Duration.ZERO) },
+            { WaggleConfig(reopenInitialBackoff = Duration.ofSeconds(2), reopenMaxBackoff = Duration.ofSeconds(1)) },
+            { WaggleConfig(maxReopenAttempts = -1) }
+        )
+        invalid.forEach { assertThat(runCatching(it).exceptionOrNull()).isInstanceOf(IllegalArgumentException::class.java) }
+        WaggleConfig(maxFrameSize = 2000, maxQueuedBytesPerConnection = 2000, maxInboundBytesPerConnection = 2000, maxReopenAttempts = 0)
     }
 }
