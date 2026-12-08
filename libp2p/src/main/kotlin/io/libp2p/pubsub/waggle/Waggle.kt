@@ -30,6 +30,8 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
 
@@ -109,6 +111,10 @@ class Waggle private constructor(
         var inboundStreams = 0
         var queuedMessages = 0
         var queuedBytes = 0L
+
+        /** Messages read from this connection and not yet handled. Also touched from Netty threads. */
+        val inboundMessages = AtomicInteger()
+        val inboundBytes = AtomicLong()
     }
 
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
@@ -286,7 +292,7 @@ class Waggle private constructor(
     }
 
     /** Initiator side: one binding instance per stream, because the topic is a per-stream parameter. */
-    private inner class SubscribeBinding(private val topic: WBytes) : ProtocolBinding<Stream> {
+    private inner class SubscribeBinding(private val cs: ConnState, private val topic: WBytes) : ProtocolBinding<Stream> {
         override val protocolDescriptor = ProtocolDescriptor(WAGGLE_PROTOCOL_ID)
 
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Stream> {
@@ -295,7 +301,7 @@ class Waggle private constructor(
             stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
             stream.pushHandler(ProtobufDecoder(ObjectPieces.getDefaultInstance()))
             stream.pushHandler(ProtobufEncoder())
-            stream.pushHandler(RecvStreamHandler(stream, topic))
+            stream.pushHandler(RecvStreamHandler(stream, cs, topic))
             return CompletableFuture.completedFuture(stream)
         }
     }
@@ -340,8 +346,12 @@ class Waggle private constructor(
     }
 
     /** Handler on a stream we opened. Everything read is an ObjectPieces for the stream's topic. */
-    private inner class RecvStreamHandler(private val stream: Stream, private val topic: WBytes) :
-        ChannelInboundHandlerAdapter() {
+    private inner class RecvStreamHandler(
+        private val stream: Stream,
+        private val cs: ConnState,
+        private val topic: WBytes
+    ) : ChannelInboundHandlerAdapter() {
+        private var overflowed = false
 
         override fun handlerAdded(ctx: ChannelHandlerContext) {
             // The handshake cannot be written from initChannel: at that point the multistream
@@ -353,9 +363,36 @@ class Waggle private constructor(
             }
         }
 
+        /**
+         * Hands [msg] to the event thread, within the connection's inbound budget. Mux streams ignore
+         * autoRead (the muxer pushes every frame into the stream as it arrives), so we cannot pause
+         * reading. Over budget we drop the message and close the stream right here, which stops the
+         * remote at once; the event thread reopens the stream later.
+         */
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
             msg as ObjectPieces
-            onEventThread { handleReceived(stream.connection, topic, msg) }
+            if (overflowed) return
+            val size = msg.serializedSize.toLong()
+            if (cs.inboundMessages.get() >= config.maxInboundMessagesPerConnection ||
+                cs.inboundBytes.get() + size > config.maxInboundBytesPerConnection
+            ) {
+                overflowed = true
+                logger.debug("Waggle inbound queue full for {}, closing the stream", cs.peer.peerId)
+                // Queued before the close, so it runs before recvStreamClosed would.
+                onEventThread { recvStreamOverflowed(cs, topic, stream) }
+                stream.close()
+                return
+            }
+            cs.inboundMessages.incrementAndGet()
+            cs.inboundBytes.addAndGet(size)
+            onEventThread {
+                try {
+                    handleReceived(cs, topic, msg)
+                } finally {
+                    cs.inboundMessages.decrementAndGet()
+                    cs.inboundBytes.addAndGet(-size)
+                }
+            }
         }
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -410,7 +447,7 @@ class Waggle private constructor(
 
     private fun openRecvStream(cs: ConnState, topic: WBytes) {
         if (topic in cs.recvStreams || !cs.opening.add(topic)) return
-        cs.connection.muxerSession().createStream(SubscribeBinding(topic)).controller
+        cs.connection.muxerSession().createStream(SubscribeBinding(cs, topic)).controller
             .whenComplete { stream, error ->
                 onEventThread(ifClosed = { stream?.close() }) {
                     cs.opening -= topic
@@ -437,11 +474,20 @@ class Waggle private constructor(
     private fun recvStreamClosed(cs: ConnState, topic: WBytes, stream: Stream) {
         if (cs.recvStreams[topic] !== stream) return // we closed it ourselves
         cs.recvStreams.remove(topic)
-        if (!wantsRecvStream(cs, topic)) return
+        if (wantsRecvStream(cs, topic)) reopenRecvStream(cs, topic, null)
+    }
 
+    /** We closed [stream] because the connection's inbound queue was full. Reopened like a remote close. */
+    private fun recvStreamOverflowed(cs: ConnState, topic: WBytes, stream: Stream) {
+        if (cs.recvStreams[topic] !== stream) return
+        cs.recvStreams.remove(topic)
+        if (wantsRecvStream(cs, topic)) reopenRecvStream(cs, topic, InboundQueueFullException())
+    }
+
+    private fun reopenRecvStream(cs: ConnState, topic: WBytes, cause: Throwable?) {
         val attempts = cs.reopenAttempts[topic] ?: 0
         val willRetry = attempts < config.maxReopenAttempts
-        notifyStreamFailed(cs, topic, null, willRetry)
+        notifyStreamFailed(cs, topic, cause, willRetry)
         if (!willRetry) return
         cs.reopenAttempts[topic] = attempts + 1
         val delay = (config.reopenInitialBackoff.toMillis() shl attempts.coerceAtMost(20))
@@ -490,13 +536,13 @@ class Waggle private constructor(
         notifyListeners { it.onSubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
     }
 
-    private fun handleReceived(conn: Connection, topic: WBytes, msg: ObjectPieces) {
-        val cs = connections[conn] ?: return
+    private fun handleReceived(cs: ConnState, topic: WBytes, msg: ObjectPieces) {
+        if (connections[cs.connection] !== cs) return
         val handler = subscribedTopics[topic] ?: return
         cs.reopenAttempts.remove(topic)
         handler.onMessage(
             cs.peer.peerId,
-            conn,
+            cs.connection,
             msg.objectID.toByteArray(),
             if (msg.hasPiecesMetadata()) msg.piecesMetadata.toByteArray() else null,
             if (msg.hasPieces()) msg.pieces.toByteArray() else null

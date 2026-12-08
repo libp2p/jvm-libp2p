@@ -41,6 +41,9 @@ class WaggleTest {
 
         /** willRetry of every onStreamFailed, in order. */
         val streamFailures = CopyOnWriteArrayList<Boolean>()
+
+        /** cause of every onStreamFailed, in order. */
+        val streamFailureCauses = CopyOnWriteArrayList<Throwable?>()
         val host: TestHost
 
         init {
@@ -55,6 +58,7 @@ class WaggleTest {
                 }
 
                 override fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {
+                    streamFailureCauses += cause
                     streamFailures += willRetry
                 }
             })
@@ -79,8 +83,10 @@ class WaggleTest {
             return conn
         }
 
-        fun subscribe(t: ByteArray = topic) {
+        /** [onMessage] runs on the event thread before each message is recorded. */
+        fun subscribe(t: ByteArray = topic, onMessage: () -> Unit = {}) {
             waggle.subscribe(t) { peer, _, objectId, metadata, pieces ->
+                onMessage()
                 messages += Message(peer, objectId, metadata, pieces)
             }.get(5, TimeUnit.SECONDS)
         }
@@ -445,5 +451,31 @@ class WaggleTest {
         // An executor the application passed in is the application's to shut down.
         assertThat(eventThread.isShutdown).isFalse()
         eventThread.shutdownNow()
+    }
+
+    @Test
+    fun `a full inbound queue closes the subscription stream and reopens it later`() {
+        val a = Node()
+        val b = Node(WaggleConfig(maxInboundMessagesPerConnection = 2, reopenInitialBackoff = Duration.ofMillis(50)))
+        a.connect(b)
+        // b's handler stalls, so whatever a sends piles up between b's stream and its handler.
+        val release = CountDownLatch(1)
+        b.subscribe { release.await() }
+        waitFor("a sees b's subscription") { a.subscribedPeers.size == 1 }
+
+        repeat(10) { a.waggle.send(topic, b.peerId, byteArrayOf(it.toByte()), null, byteArrayOf(1)) }
+
+        // The third message does not fit: b closes the stream at once, without waiting for its handler.
+        waitFor("a sees b drop the subscription") { a.unsubscribedPeers.size == 1 }
+        release.countDown()
+        waitFor("b reports the overflow") { b.streamFailureCauses.isNotEmpty() }
+        assertThat(b.streamFailureCauses.first()).isInstanceOf(InboundQueueFullException::class.java)
+        assertThat(b.streamFailures.first()).isTrue()
+        // Only what fit reached the handler.
+        assertThat(b.messages.map { it.objectId[0] }).containsExactly(0, 1)
+
+        waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
+        a.send(b, 42, null, byteArrayOf(1))
+        waitFor("delivery on the reopened stream") { b.messages.size == 3 }
     }
 }
