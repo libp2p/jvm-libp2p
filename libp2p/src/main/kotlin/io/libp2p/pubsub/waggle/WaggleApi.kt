@@ -4,13 +4,28 @@ import io.libp2p.core.Connection
 import io.libp2p.core.PeerId
 import java.time.Duration
 
+/**
+ * Marks the Waggle API, which follows a working draft of the spec (libp2p/specs#732) and will
+ * change with it, without deprecation.
+ *
+ * The suppression is for Kotlin 1.6, where RequiresOptIn itself is experimental without
+ * `-opt-in=kotlin.RequiresOptIn`. Opt-in is enforced either way. Java callers do not see it.
+ */
+@Suppress("OPT_IN_IS_NOT_ENABLED")
+@RequiresOptIn(message = "Waggle follows a draft spec and its API will change without notice", level = RequiresOptIn.Level.ERROR)
+@Retention(AnnotationRetention.BINARY)
+@Target(AnnotationTarget.CLASS, AnnotationTarget.FUNCTION, AnnotationTarget.PROPERTY, AnnotationTarget.TYPEALIAS)
+annotation class ExperimentalWaggleApi
+
 /** Receives every message of a subscribed topic. Called on the Waggle event thread: hand expensive work off. */
+@ExperimentalWaggleApi
 fun interface WaggleTopicHandler {
     /** [metadata] and [pieces] are null when the field is absent, which is distinct from empty. */
     fun onMessage(peer: PeerId, connection: Connection, objectId: ByteArray, metadata: ByteArray?, pieces: ByteArray?)
 }
 
 /** All callbacks run on the Waggle event thread. Hand expensive work off. */
+@ExperimentalWaggleApi
 interface WaggleEventListener {
     /** The remote subscribed to [topic] on [connection]: we can now send it messages. */
     fun onSubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {}
@@ -28,6 +43,7 @@ interface WaggleEventListener {
     fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {}
 }
 
+@ExperimentalWaggleApi
 data class WaggleConfig(
     /** Maximum size of one protobuf frame, not counting its length prefix. */
     val maxFrameSize: Int = 65536,
@@ -57,10 +73,13 @@ data class WaggleConfig(
 )
 
 /** The peer holds no subscription to the topic with us. */
+@ExperimentalWaggleApi
 class PeerNotSubscribedException : RuntimeException("the peer is not subscribed to the topic")
 
 /** The connection's inbound queue is full: we closed the subscription stream the next message came on. */
+@ExperimentalWaggleApi
 class InboundQueueFullException : RuntimeException("the connection's inbound queue is full")
 
 /** The connection's outbound queue is full; the message was not queued. */
+@ExperimentalWaggleApi
 class QueueFullException : RuntimeException("the connection's outbound queue is full")
