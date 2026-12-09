@@ -48,6 +48,15 @@ dependencies {
     jmhImplementation(project(":tools:schedulers"))
 }
 
+// WaggleRustInteropTest runs only when WAGGLE_RUST_PEER names the Rust test peer's binary. Declare
+// both as inputs, so that setting the variable or rebuilding the binary reruns the tests instead of
+// replaying an earlier result in which they were skipped.
+tasks.test {
+    val waggleRustPeer = System.getenv("WAGGLE_RUST_PEER").orEmpty()
+    inputs.property("waggleRustPeer", waggleRustPeer)
+    if (waggleRustPeer.isNotEmpty()) inputs.files(waggleRustPeer).withPropertyName("waggleRustPeerBinary")
+}
+
 protobuf {
     protoc {
         artifact = "com.google.protobuf:protoc"
