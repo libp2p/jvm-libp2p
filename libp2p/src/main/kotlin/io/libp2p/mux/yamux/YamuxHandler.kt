@@ -12,18 +12,31 @@ import io.libp2p.etc.util.netty.mux.MuxChannel
 import io.libp2p.etc.util.netty.mux.MuxId
 import io.libp2p.mux.*
 import io.netty.buffer.ByteBuf
+import io.netty.channel.ChannelFutureListener
 import io.netty.channel.ChannelHandlerContext
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.properties.Delegates
 
 const val DEFAULT_MAX_BUFFERED_CONNECTION_WRITES = 10 * 1024 * 1024 // 10 MiB
 const val DEFAULT_ACK_BACKLOG_LIMIT = 256
 
 const val INITIAL_WINDOW_SIZE = 256 * 1024
+
+// The window is a 32-bit unsigned quantity: the Length field of a window update is 32 bits
+const val MAX_WINDOW_SIZE = 0xFFFFFFFFL
+
+// Go Away error code for a protocol error
+const val GO_AWAY_PROTOCOL_ERROR = 1L
+
+// How long to wait for the Go Away frame to be written before closing the connection regardless
+const val GO_AWAY_CLOSE_TIMEOUT_MILLIS = 5_000L
 
 open class YamuxHandler(
     override val multistreamProtocol: MultistreamProtocol,
@@ -41,7 +54,7 @@ open class YamuxHandler(
         val outbound: Boolean
     ) {
         val acknowledged = AtomicBoolean(false)
-        val sendWindowSize = AtomicInteger(initialWindowSize)
+        val sendWindowSize = AtomicLong(initialWindowSize.toLong())
         val receiveWindowSize = AtomicInteger(initialWindowSize)
         val sendBuffer = ByteBufQueue()
         var closedForWriting by Delegates.writeOnce(false)
@@ -78,8 +91,12 @@ open class YamuxHandler(
         }
 
         private fun handleWindowUpdate(msg: YamuxFrame) {
-            val delta = msg.length.toInt()
-            sendWindowSize.addAndGet(delta)
+            val newWindow = sendWindowSize.addAndGet(msg.length)
+            if (newWindow > MAX_WINDOW_SIZE) {
+                // The window no longer fits its 32-bit field: a protocol error
+                closeConnectionWithProtocolError()
+                throw InvalidFrameMuxerException("Yamux window update overflows the send window of stream $id: $newWindow")
+            }
             // try to send any buffered messages after the window update
             drainBufferAndMaybeClose()
         }
@@ -124,9 +141,9 @@ open class YamuxHandler(
         }
 
         private fun drainBufferAndMaybeClose() {
-            val maxSendLength = max(0, sendWindowSize.get())
+            val maxSendLength = min(max(0L, sendWindowSize.get()), Int.MAX_VALUE.toLong()).toInt()
             val data = sendBuffer.take(maxSendLength)
-            sendWindowSize.addAndGet(-data.readableBytes())
+            sendWindowSize.addAndGet(-data.readableBytes().toLong())
             data.sliceMaxSize(maxFrameDataLength)
                 .forEach { slicedData ->
                     val length = slicedData.readableBytes()
@@ -172,10 +189,16 @@ open class YamuxHandler(
     private val streamHandlers: MutableMap<MuxId, YamuxStreamHandler> = ConcurrentHashMap()
 
     /**
-     * Would contain GoAway error code when received, or would be completed with [ConnectionClosedException]
-     * when the connection closed without GoAway message
+     * Would contain GoAway error code when received (or when we send one because of a protocol error),
+     * or would be completed with [ConnectionClosedException] when the connection closed without GoAway message
      */
     val goAwayPromise = CompletableFuture<Long>()
+
+    /** Overridable for tests only */
+    protected open val goAwayCloseTimeoutMillis = GO_AWAY_CLOSE_TIMEOUT_MILLIS
+
+    // Set once we have sent a protocol error Go Away: the connection is going down, ignore the peer
+    private var closingOnProtocolError = false
 
     private fun getStreamHandlerOrThrow(id: MuxId): YamuxStreamHandler = getStreamHandlerOrReleaseAndThrow(id, null)
 
@@ -199,6 +222,11 @@ open class YamuxHandler(
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
         msg as YamuxFrame
 
+        if (closingOnProtocolError) {
+            msg.data?.let { releaseMessage(it) }
+            return
+        }
+
         when (msg.type) {
             YamuxType.PING -> handlePing(msg)
             YamuxType.GO_AWAY -> handleGoAway(msg)
@@ -220,6 +248,19 @@ open class YamuxHandler(
 
     private fun abruptlyCloseConnection() {
         getChannelHandlerContext().close()
+    }
+
+    private fun closeConnectionWithProtocolError() {
+        val ctx = getChannelHandlerContext()
+        closingOnProtocolError = true
+        goAwayPromise.complete(GO_AWAY_PROTOCOL_ERROR)
+        // Close once the frame is written: closing right away can fail a write that is still buffered
+        ctx.writeAndFlush(
+            YamuxFrame(YamuxId.sessionId(ctx.channel().id()), YamuxType.GO_AWAY, YamuxFlag.NONE, GO_AWAY_PROTOCOL_ERROR)
+        ).addListener(ChannelFutureListener.CLOSE)
+        // A peer that stopped reading would keep the write pending forever
+        val fallbackClose = ctx.executor().schedule({ ctx.close() }, goAwayCloseTimeoutMillis, TimeUnit.MILLISECONDS)
+        ctx.channel().closeFuture().addListener { fallbackClose.cancel(false) }
     }
 
     private fun validateSynRemoteMuxId(id: MuxId) {
