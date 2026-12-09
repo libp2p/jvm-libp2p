@@ -49,7 +49,9 @@ private const val PIECES_FIELD = 4
  * Transport for the Waggle pubsub protocol (libp2p/specs#732, r1 draft).
  *
  * Experimental: the spec is a working draft and this API will change with it. Kotlin callers have
- * to opt in with [ExperimentalWaggleApi]; Java callers get no such check. Nothing here is active
+ * to opt in with [ExperimentalWaggleApi]; Java callers get no such check. The protobuf classes
+ * generated in `io.libp2p.protocol.waggle.pb` are public, as protoc makes them, and carry no
+ * opt-in; they are wire format, not part of the supported API. Nothing here is active
  * unless an application creates an instance and registers it on a Host with `protocols { +waggle }`.
  *
  * This is the wire only. Waggle never interprets object ids, metadata or pieces, and this class
