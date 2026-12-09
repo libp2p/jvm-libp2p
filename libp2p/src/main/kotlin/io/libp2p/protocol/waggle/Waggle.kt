@@ -3,12 +3,14 @@ package io.libp2p.protocol.waggle
 import com.google.protobuf.ByteString
 import io.libp2p.core.Connection
 import io.libp2p.core.ConnectionHandler
+import io.libp2p.core.NoSuchRemoteProtocolException
 import io.libp2p.core.P2PChannel
 import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.core.multistream.ProtocolBinding
 import io.libp2p.core.multistream.ProtocolDescriptor
 import io.libp2p.etc.types.WBytes
+import io.libp2p.etc.types.hasCauseOfType
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
 import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
@@ -126,7 +128,9 @@ class Waggle private constructor(
 
         /** Streams we opened, by topic: we read ObjectPieces from them. Only on the peer's primary connection. */
         val recvStreams = HashMap<WBytes, Stream>()
-        val opening = HashSet<WBytes>()
+
+        /** Streams we are opening, by topic. */
+        val opening = HashMap<WBytes, PendingOpen>()
         val reopenAttempts = HashMap<WBytes, Int>()
 
         /** Pending reopens of streams in [recvStreams], by topic. */
@@ -147,6 +151,21 @@ class Waggle private constructor(
         /** Messages read from this connection and not yet handled. Also touched from Netty threads. */
         val inboundMessages = AtomicInteger()
         val inboundBytes = AtomicLong()
+    }
+
+    /** A subscription stream being opened, which unsubscribe and close can still cancel. */
+    private class PendingOpen {
+        /** Read on the stream's Netty thread before the handshake is written. */
+        @Volatile
+        var cancelled = false
+
+        /** Completes when the muxer has created the stream, before negotiation. */
+        var stream: CompletableFuture<out Stream>? = null
+
+        fun cancel() {
+            cancelled = true
+            stream?.thenAccept { it.close() }
+        }
     }
 
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
@@ -198,6 +217,7 @@ class Waggle private constructor(
         return submit {
             if (subscribedTopics.remove(t) != null) {
                 connections.values.forEach { cs ->
+                    cs.opening.remove(t)?.cancel()
                     cs.recvStreams.remove(t)?.close()
                     cs.reopenTimers.remove(t)?.cancel(false)
                     // A later subscribe starts afresh, even for a topic we had given up on.
@@ -287,6 +307,7 @@ class Waggle private constructor(
                 guarded {
                     connections.values.forEach { cs ->
                         cs.cancelTimers()
+                        cs.opening.values.forEach { it.cancel() }
                         cs.recvStreams.values.forEach { it.close() }
                         cs.sendStreams.values.forEach { it.stream.close() }
                     }
@@ -353,7 +374,11 @@ class Waggle private constructor(
     }
 
     /** Initiator side: one binding instance per stream, because the topic is a per-stream parameter. */
-    private inner class SubscribeBinding(private val cs: ConnState, private val topic: WBytes) : ProtocolBinding<Stream> {
+    private inner class SubscribeBinding(
+        private val cs: ConnState,
+        private val topic: WBytes,
+        private val pending: PendingOpen
+    ) : ProtocolBinding<Stream> {
         override val protocolDescriptor = ProtocolDescriptor(WAGGLE_PROTOCOL_ID)
 
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Stream> {
@@ -362,7 +387,7 @@ class Waggle private constructor(
             stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
             stream.pushHandler(ProtobufDecoder(ObjectPieces.getDefaultInstance()))
             stream.pushHandler(ProtobufEncoder())
-            stream.pushHandler(RecvStreamHandler(stream, cs, topic))
+            stream.pushHandler(RecvStreamHandler(stream, cs, topic, pending))
             return CompletableFuture.completedFuture(stream)
         }
     }
@@ -442,7 +467,8 @@ class Waggle private constructor(
     private inner class RecvStreamHandler(
         private val stream: Stream,
         private val cs: ConnState,
-        private val topic: WBytes
+        private val topic: WBytes,
+        private val pending: PendingOpen
     ) : ChannelInboundHandlerAdapter() {
         private var overflowed = false
 
@@ -452,7 +478,14 @@ class Waggle private constructor(
             // prefix. They are removed later in the same event loop task, so queue the write
             // behind it.
             ctx.executor().execute {
-                ctx.writeAndFlush(TopicSubscription.newBuilder().setTopicID(ByteString.copyFrom(topic.array)).build())
+                // An unsubscribe or close while we negotiated cancelled the stream: no handshake.
+                // PendingOpen.cancel sets the flag before it closes the stream on this thread, so
+                // the handshake is never written after a cancel.
+                if (pending.cancelled) {
+                    stream.close()
+                } else {
+                    ctx.writeAndFlush(TopicSubscription.newBuilder().setTopicID(ByteString.copyFrom(topic.array)).build())
+                }
             }
         }
 
@@ -544,16 +577,18 @@ class Waggle private constructor(
         topic in subscribedTopics && connections[cs.connection] === cs && cs.peer.primary === cs
 
     private fun openRecvStream(cs: ConnState, topic: WBytes) {
-        if (topic in cs.recvStreams || !cs.opening.add(topic)) return
-        cs.connection.muxerSession().createStream(SubscribeBinding(cs, topic)).controller
+        if (topic in cs.recvStreams || topic in cs.opening) return
+        val pending = PendingOpen()
+        cs.opening[topic] = pending
+        val promise = cs.connection.muxerSession().createStream(SubscribeBinding(cs, topic, pending))
+        pending.stream = promise.stream
+        promise.controller
             .whenComplete { stream, error ->
                 onEventThread(ifClosed = { stream?.close() }) {
-                    cs.opening -= topic
+                    if (cs.opening[topic] === pending) cs.opening.remove(topic)
                     when {
-                        error != null -> {
-                            // Typically the peer does not speak Waggle. Reported, never retried.
-                            if (connections[cs.connection] === cs) notifyStreamFailed(cs, topic, error, false)
-                        }
+                        pending.cancelled -> stream?.close()
+                        error != null -> recvStreamOpenFailed(cs, topic, error)
                         !wantsRecvStream(cs, topic) || topic in cs.recvStreams -> stream.close()
                         else -> {
                             cs.recvStreams[topic] = stream
@@ -562,6 +597,20 @@ class Waggle private constructor(
                     }
                 }
             }
+    }
+
+    /**
+     * A peer that does not speak Waggle (multistream answered that the protocol is not supported)
+     * is reported once and never retried. Any other failure, such as no stream credit for now or a
+     * stream reset during negotiation, is retried like a stream the remote closed.
+     */
+    private fun recvStreamOpenFailed(cs: ConnState, topic: WBytes, error: Throwable) {
+        if (connections[cs.connection] !== cs) return
+        if (error.hasCauseOfType(NoSuchRemoteProtocolException::class)) {
+            notifyStreamFailed(cs, topic, error, false)
+        } else if (wantsRecvStream(cs, topic)) {
+            reopenRecvStream(cs, topic, error)
+        }
     }
 
     /**
