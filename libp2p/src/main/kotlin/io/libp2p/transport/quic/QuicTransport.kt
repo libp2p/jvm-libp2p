@@ -17,7 +17,9 @@ import io.libp2p.etc.STREAM
 import io.libp2p.etc.types.*
 import io.libp2p.etc.util.MultiaddrUtils
 import io.libp2p.etc.util.netty.nettyInitializer
+import io.libp2p.security.tls.InvalidTlsCertificateException
 import io.libp2p.security.tls.Libp2pTrustManager
+import io.libp2p.security.tls.TlsPeerIdentity
 import io.libp2p.security.tls.buildCert
 import io.libp2p.security.tls.getJavaKey
 import io.libp2p.security.tls.verifyAndExtractIdentity
@@ -36,6 +38,7 @@ import org.slf4j.LoggerFactory
 import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.SocketAddress
+import java.security.cert.Certificate
 import java.util.*
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -107,6 +110,27 @@ class QuicTransport(
             ctx.close()
         }
     }
+
+    /**
+     * Reads the libp2p identity from the certificate an inbound peer presented in the handshake.
+     * If the certificate is rejected, logs that at debug, closes the channel and returns null.
+     */
+    internal fun inboundPeerIdentity(ctx: ChannelHandlerContext, peerCerts: Array<Certificate>): TlsPeerIdentity? =
+        try {
+            verifyAndExtractIdentity(peerCerts)
+        } catch (e: InvalidTlsCertificateException) {
+            // Libp2pTrustManager accepted this certificate during the handshake, but its validity
+            // window is checked against the clock again here, so a peer can present a certificate
+            // that expires (or becomes valid) in between. That is the peer's doing, not a local fault.
+            val channel = ctx.channel()
+            logger.debug(
+                "Rejected certificate of inbound peer {} after the handshake, closing",
+                (channel as? QuicChannel)?.remoteSocketAddress() ?: channel.remoteAddress(),
+                e
+            )
+            ctx.close()
+            null
+        }
 
     /**
      * Routes a completed inbound (server-side) handshake, applying the hole-punch identity guard
@@ -540,7 +564,7 @@ class QuicTransport(
                                 val peerCerts = (ctx.channel() as QuicChannel).sslEngine()
                                     ?.session?.peerCertificates
                                 if (!peerCerts.isNullOrEmpty()) {
-                                    val remoteIdentity = verifyAndExtractIdentity(peerCerts)
+                                    val remoteIdentity = inboundPeerIdentity(ctx, peerCerts) ?: return
 
                                     logger.debug("Handshake completed with remote peer id: {}", remoteIdentity.peerId)
 
