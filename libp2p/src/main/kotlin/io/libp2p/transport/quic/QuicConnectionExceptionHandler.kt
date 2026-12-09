@@ -21,7 +21,7 @@ class QuicConnectionExceptionHandler : ChannelInboundHandlerAdapter() {
             logger.debug(
                 "QUIC connection error on channel {} (local={}, remote={}), closing",
                 channel.id(),
-                channel.localAddress(),
+                (channel as? QuicChannel)?.localSocketAddress() ?: channel.localAddress(),
                 (channel as? QuicChannel)?.remoteSocketAddress() ?: channel.remoteAddress(),
                 cause
             )
