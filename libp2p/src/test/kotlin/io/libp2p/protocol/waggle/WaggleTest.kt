@@ -535,15 +535,20 @@ class WaggleTest {
         val b = Node(WaggleConfig(maxInboundMessagesPerConnection = 2, reopenInitialBackoff = Duration.ofMillis(50)))
         a.connect(b)
         // b's handler stalls, so whatever a sends piles up between b's stream and its handler.
+        // Bounded, and released in finally: b's event thread is Waggle's own, which teardown only
+        // shuts down gracefully, so a failed assertion would otherwise leave it waiting for good.
         val release = CountDownLatch(1)
-        b.subscribe { release.await() }
-        waitFor("a sees b's subscription") { a.subscribedPeers.size == 1 }
+        b.subscribe { release.await(10, TimeUnit.SECONDS) }
+        try {
+            waitFor("a sees b's subscription") { a.subscribedPeers.size == 1 }
 
-        repeat(10) { a.waggle.send(topic, b.peerId, byteArrayOf(it.toByte()), null, byteArrayOf(1)) }
+            repeat(10) { a.waggle.send(topic, b.peerId, byteArrayOf(it.toByte()), null, byteArrayOf(1)) }
 
-        // The third message does not fit: b closes the stream at once, without waiting for its handler.
-        waitFor("a sees b drop the subscription") { a.unsubscribedPeers.size == 1 }
-        release.countDown()
+            // The third message does not fit: b closes the stream at once, without waiting for its handler.
+            waitFor("a sees b drop the subscription") { a.unsubscribedPeers.size == 1 }
+        } finally {
+            release.countDown()
+        }
         waitFor("b reports the overflow") { b.streamFailureCauses.isNotEmpty() }
         assertThat(b.streamFailureCauses.first()).isInstanceOf(InboundQueueFullException::class.java)
         assertThat(b.streamFailures.first()).isTrue()

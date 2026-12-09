@@ -6,7 +6,8 @@ import java.time.Duration
 
 /**
  * Marks the Waggle API, which follows a working draft of the spec (libp2p/specs#732) and will
- * change with it, without deprecation.
+ * change with it, without deprecation. It does not cover the generated protobuf classes in
+ * `io.libp2p.protocol.waggle.pb`, which cannot be annotated and are not part of the supported API.
  *
  * The suppression is for Kotlin 1.6, where RequiresOptIn itself is experimental without
  * `-opt-in=kotlin.RequiresOptIn`. Opt-in is enforced either way. Java callers do not see it.

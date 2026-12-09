@@ -17,9 +17,11 @@ import io.libp2p.transport.quic.QuicTransport
 import io.libp2p.transport.tcp.TcpTransport
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import java.io.File
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -30,12 +32,15 @@ import java.util.concurrent.TimeUnit
  * Waggle against the Rust implementation Lighthouse runs (dknopik/waggle, pinned in
  * `src/test/rust/waggle-peer/Cargo.toml`).
  *
- * Runs only when WAGGLE_RUST_PEER names the peer's binary:
+ * Runs only when WAGGLE_RUST_PEER names the peer's binary, and fails rather than skips when it
+ * names no executable file:
  * ```
  * (cd libp2p/src/test/rust/waggle-peer && cargo build --release)
  * WAGGLE_RUST_PEER=$PWD/libp2p/src/test/rust/waggle-peer/target/release/waggle-peer \
- *   ./gradlew :libp2p:test --tests "io.libp2p.protocol.waggle.WaggleRustInteropTest"
+ *   ./gradlew :libp2p:test --tests "io.libp2p.protocol.waggle.WaggleRustInteropTest" --rerun-tasks
  * ```
+ * Keep `--rerun-tasks`: Gradle does not see WAGGLE_RUST_PEER, so without it a run with the
+ * variable set can replay an earlier result in which these tests were skipped.
  */
 @EnabledIfEnvironmentVariable(named = "WAGGLE_RUST_PEER", matches = ".+")
 class WaggleRustInteropTest {
@@ -154,6 +159,15 @@ class WaggleRustInteropTest {
 
         fun send(to: RustPeer, objectId: Int, metadata: ByteArray?, pieces: ByteArray?): CompletableFuture<Unit> =
             waggle.send(topic, to.peerId, byteArrayOf(objectId.toByte()), metadata, pieces)
+    }
+
+    companion object {
+        @JvmStatic
+        @BeforeAll
+        fun checkPeerBinary() {
+            val binary = File(System.getenv("WAGGLE_RUST_PEER"))
+            check(binary.isFile && binary.canExecute()) { "WAGGLE_RUST_PEER names no executable file: $binary" }
+        }
     }
 
     @AfterEach
