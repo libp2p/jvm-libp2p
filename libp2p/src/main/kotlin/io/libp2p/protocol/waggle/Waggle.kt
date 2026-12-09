@@ -1,6 +1,7 @@
 package io.libp2p.protocol.waggle
 
 import com.google.protobuf.ByteString
+import com.google.protobuf.CodedOutputStream
 import io.libp2p.core.Connection
 import io.libp2p.core.ConnectionHandler
 import io.libp2p.core.NoSuchRemoteProtocolException
@@ -38,6 +39,11 @@ import java.util.concurrent.atomic.AtomicLong
 
 @ExperimentalWaggleApi
 const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
+
+// Field numbers of ObjectPieces in waggle.proto.
+private const val OBJECT_ID_FIELD = 2
+private const val PIECES_METADATA_FIELD = 3
+private const val PIECES_FIELD = 4
 
 /**
  * Transport for the Waggle pubsub protocol (libp2p/specs#732, r1 draft).
@@ -177,6 +183,10 @@ class Waggle private constructor(
      */
     private val inboundStreamCounts = ConcurrentHashMap<Connection, AtomicInteger>()
 
+    /** Messages, and their bytes, passed to [send] that the event thread has not taken up yet. */
+    private val pendingSends = AtomicInteger()
+    private val pendingSendBytes = AtomicLong()
+
     /** Inbound streams that have not sent their TopicSubscription yet. Touched from Netty threads. */
     private val handshaking: MutableSet<Stream> = ConcurrentHashMap.newKeySet()
 
@@ -232,9 +242,10 @@ class Waggle private constructor(
      * we do not. Messages to one peer on one topic are written in the order they were sent.
      *
      * Completes when the message has been written to the stream. Fails, without queueing
-     * anything, with [PeerNotSubscribedException], [QueueFullException],
-     * [IllegalArgumentException] when the message exceeds `maxFrameSize`, or
-     * [IllegalStateException] once this instance is closed.
+     * anything, with [PeerNotSubscribedException], [QueueFullException] (over `maxPendingSends`
+     * or over the connection's budget), [IllegalArgumentException] when the message exceeds
+     * `maxFrameSize`, or [IllegalStateException] once this instance is closed. The size and the
+     * pending-send bound are checked before this returns, on the calling thread.
      *
      * All arrays are copied before this returns, so the caller may reuse them.
      */
@@ -245,6 +256,12 @@ class Waggle private constructor(
         metadata: ByteArray?,
         pieces: ByteArray?
     ): CompletableFuture<Unit> {
+        // Size and pending bound first, on the calling thread, before we copy and hold anything.
+        val size = frameSize(objectId, metadata, pieces)
+        if (size > config.maxFrameSize) {
+            return failedFuture(IllegalArgumentException("frame of $size bytes exceeds maxFrameSize ${config.maxFrameSize}"))
+        }
+        if (!reservePendingSend(size)) return failedFuture(QueueFullException())
         // Built here, not on the event thread: ByteString.copyFrom copies, and the caller may reuse
         // its buffers once we return.
         val t = WBytes(topic.copyOf())
@@ -255,8 +272,6 @@ class Waggle private constructor(
         val written = CompletableFuture<Unit>()
         submit {
             val (cs, sendStream) = peers[peer]?.sendStream(t) ?: throw PeerNotSubscribedException()
-            val size = msg.serializedSize
-            require(size <= config.maxFrameSize) { "frame of $size bytes exceeds maxFrameSize ${config.maxFrameSize}" }
             if (cs.queuedMessages >= config.maxQueuedMessagesPerConnection ||
                 cs.queuedBytes + size > config.maxQueuedBytesPerConnection
             ) {
@@ -268,10 +283,12 @@ class Waggle private constructor(
             cs.queuedMessages++
             cs.queuedBytes += size
             future.addListener { result ->
-                onEventThread {
+                val release: () -> Unit = {
                     cs.queuedMessages--
                     cs.queuedBytes -= size
                 }
+                // On the event thread, where the counters live; also if that task is refused.
+                onEventThread(ifClosed = release, block = release)
                 if (result.isSuccess) {
                     written.complete(Unit)
                 } else {
@@ -282,9 +299,36 @@ class Waggle private constructor(
                     sendStream.stream.close()
                 }
             }
-        }.whenComplete { _, error -> if (error != null) written.completeExceptionally(error) }
+        }.whenComplete { _, error ->
+            // Every path ends here exactly once: run, failed, refused by the executor, or closed.
+            releasePendingSend(size)
+            if (error != null) written.completeExceptionally(error)
+        }
         return written
     }
+
+    /** The serialized size of the ObjectPieces [send] builds, without building it. */
+    private fun frameSize(objectId: ByteArray, metadata: ByteArray?, pieces: ByteArray?): Int =
+        CodedOutputStream.computeByteArraySize(OBJECT_ID_FIELD, objectId) +
+            (metadata?.let { CodedOutputStream.computeByteArraySize(PIECES_METADATA_FIELD, it) } ?: 0) +
+            (pieces?.let { CodedOutputStream.computeByteArraySize(PIECES_FIELD, it) } ?: 0)
+
+    private fun reservePendingSend(size: Int): Boolean {
+        val messages = pendingSends.incrementAndGet()
+        val bytes = pendingSendBytes.addAndGet(size.toLong())
+        if (messages > config.maxPendingSends || bytes > config.maxPendingSendBytes) {
+            releasePendingSend(size)
+            return false
+        }
+        return true
+    }
+
+    private fun releasePendingSend(size: Int) {
+        pendingSends.decrementAndGet()
+        pendingSendBytes.addAndGet(-size.toLong())
+    }
+
+    private fun <T> failedFuture(e: Throwable) = CompletableFuture<T>().also { it.completeExceptionally(e) }
 
     /** Peers that currently hold a subscription to [topic] with us. */
     fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> {
