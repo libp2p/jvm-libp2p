@@ -72,7 +72,11 @@ class Gossip @JvmOverloads constructor(
 
     override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
         logger.trace("Gossip initChannel - selected protocol: {}", selectedProtocol)
-        router.addPeerWithDebugHandler(ch as Stream, debugGossipHandler)
+        val stream = ch as Stream
+        if (stream.isInitiator) {
+            outboundStreams.streamReady(stream.remotePeerId())
+        }
+        router.addPeerWithDebugHandler(stream, debugGossipHandler)
         return CompletableFuture.completedFuture(Unit)
     }
 }

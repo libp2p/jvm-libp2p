@@ -19,6 +19,17 @@ class P2PServiceSemiDuplexTest {
 
     @Test
     fun `stream added after the other stream of its peer was closed is not paired with the stale peer`() {
+        assertNewStreamReplacesStalePeer()
+    }
+
+    @Test
+    fun `stream added after the other stream of its peer was closed is kept when dropping the stale peer throws`() {
+        gossipRouterA.peerDroppedHandler = { _, _ -> throw RuntimeException("Test exception") }
+
+        assertNewStreamReplacesStalePeer()
+    }
+
+    private fun assertNewStreamReplacesStalePeer() {
         val outbound = routerA.connect(routerB)
         val inbound = routerB.connect(routerA)
         waitFor { peerChannels() == listOf(outbound.ch1 to inbound.ch2) }

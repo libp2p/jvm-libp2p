@@ -10,6 +10,7 @@ import io.libp2p.core.pubsub.Subscriber
 import io.libp2p.core.pubsub.Topic
 import io.libp2p.etc.types.toByteArray
 import io.libp2p.etc.types.toByteBuf
+import io.libp2p.etc.util.P2PService.PeerHandler
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.security.noise.NoiseXXSecureChannel
 import io.libp2p.transport.tcp.TcpTransport
@@ -77,17 +78,16 @@ class GossipMultipleConnectionsTest {
 
         // Closing the connection which carries our outbound stream leaves us without one while we
         // are still connected to the peer via the other connection.
-        val streamConnection = router1.submitOnEventThread { router1.peers[0].getOutboundHandler()!!.stream.connection }.join()
+        val stalePeer1 = peer(router1)
+        val stalePeer2 = peer(router2)
+        val streamConnection = router1.submitOnEventThread { stalePeer1.getOutboundHandler()!!.stream.connection }.join()
         val remainingConnection = connections.first { it !== streamConnection }
         streamConnection.close().get(5, TimeUnit.SECONDS)
         assertThat(remainingConnection.closeFuture()).isNotDone
 
-        waitFor { gossipConnected(router1) && gossipConnected(router2) }
-        waitFor { router1.getPeerTopics().join().values.any { topic.topic in it } }
-        // Wait for the peer to be grafted rather than just re-subscribed. The peer handler is
-        // rebuilt on the remaining connection, so publishing straight after the subscription
-        // arrives can still find `peersTopics` empty for the new handler.
-        waitFor { meshed(router1) && meshed(router2) }
+        // The peer handlers are rebuilt over the remaining connection. Wait for the new ones to be
+        // grafted, as the stale ones may still look connected and meshed for a while.
+        waitFor { recovered(router1, stalePeer1) && recovered(router2, stalePeer2) }
 
         val msgBytes = ByteArray(32) { 0xab.toByte() }
         gossip1.createPublisher(null).publish(msgBytes.toByteBuf(), topic).get(10, TimeUnit.SECONDS)
@@ -108,14 +108,22 @@ class GossipMultipleConnectionsTest {
         return connection
     }
 
-    private fun meshed(router: GossipRouter) =
-        router.submitOnEventThread { router.mesh[topic.topic]?.isNotEmpty() == true }.join()
-
     // router state is only safe to read on its event thread
+
+    private fun peer(router: GossipRouter): PeerHandler = router.submitOnEventThread { router.peers.single() }.join()
+
     private fun gossipConnected(router: GossipRouter) = router.submitOnEventThread {
         router.peers.size == 1 &&
             router.peers[0].getInboundHandler() != null &&
             router.peers[0].getOutboundHandler() != null
+    }.join()
+
+    private fun recovered(router: GossipRouter, stalePeer: PeerHandler) = router.submitOnEventThread {
+        val peer = router.peers.singleOrNull()
+        val streams = listOfNotNull(peer?.getInboundHandler(), peer?.getOutboundHandler())
+        peer != null && peer !== stalePeer &&
+            streams.size == 2 && streams.none { it.stream.connection.closeFuture().isDone } &&
+            router.mesh[topic.topic]?.contains(peer) == true
     }.join()
 
     private fun waitFor(predicate: () -> Boolean) {

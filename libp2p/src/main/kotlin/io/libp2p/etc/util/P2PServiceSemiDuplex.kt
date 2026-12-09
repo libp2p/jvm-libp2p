@@ -33,29 +33,35 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
 
     override fun streamAdded(streamHandler: StreamHandler) {
         val stream = streamHandler.stream
-        val peerHandler = peers.find { it.peerId == stream.remotePeerId() }?.let { dropIfStale(it as SDPeerHandler) }
-        if (peerHandler == null) {
-            super.streamAdded(streamHandler)
-        } else {
-            when {
-                peerHandler.otherStreamHandler != null -> {
-                    streamHandler.closeAbruptly()
-                    throw BadPeerException(
-                        "Third stream $stream for peer ${peerHandler.peerId} which already has " +
-                            "${peerHandler.streamHandler.stream} and ${peerHandler.otherStreamHandler?.stream}. Closing it"
-                    )
+        val peerHandler = peers.find { it.peerId == stream.remotePeerId() } as SDPeerHandler?
+        val staleStream = peerHandler?.let(::closedStream)
+        when {
+            peerHandler == null -> super.streamAdded(streamHandler)
+            staleStream != null -> {
+                // the new stream gets a peer of its own even if dropping the stale one throws
+                try {
+                    streamDisconnected(staleStream)
+                } finally {
+                    super.streamAdded(streamHandler)
                 }
-                peerHandler.streamHandler.stream.isInitiator == stream.isInitiator -> {
-                    streamHandler.closeAbruptly()
-                    throw BadPeerException(
-                        "Duplicate stream $stream with initiator = ${stream.isInitiator} for peer " +
-                            "${peerHandler.peerId} which already has ${peerHandler.streamHandler.stream}. Closing it"
-                    )
-                }
-                else -> {
-                    peerHandler.otherStreamHandler = streamHandler
-                    streamHandler.initPeerHandler(peerHandler)
-                }
+            }
+            peerHandler.otherStreamHandler != null -> {
+                streamHandler.closeAbruptly()
+                throw BadPeerException(
+                    "Third stream $stream for peer ${peerHandler.peerId} which already has " +
+                        "${peerHandler.streamHandler.stream} and ${peerHandler.otherStreamHandler?.stream}. Closing it"
+                )
+            }
+            peerHandler.streamHandler.stream.isInitiator == stream.isInitiator -> {
+                streamHandler.closeAbruptly()
+                throw BadPeerException(
+                    "Duplicate stream $stream with initiator = ${stream.isInitiator} for peer " +
+                        "${peerHandler.peerId} which already has ${peerHandler.streamHandler.stream}. Closing it"
+                )
+            }
+            else -> {
+                peerHandler.otherStreamHandler = streamHandler
+                streamHandler.initPeerHandler(peerHandler)
             }
         }
     }
@@ -66,15 +72,11 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
      * the new stream with a peer whose other stream is gone would get the new stream closed as soon as
      * that unregistration is processed, so the stale peer is dropped first.
      *
-     * @return [peerHandler] or `null` if it was dropped
+     * @return a stream of [peerHandler] whose channel is closed already, if any
      */
-    private fun dropIfStale(peerHandler: SDPeerHandler): SDPeerHandler? {
-        val closedStream = listOfNotNull(peerHandler.streamHandler, peerHandler.otherStreamHandler)
+    private fun closedStream(peerHandler: SDPeerHandler): StreamHandler? =
+        listOfNotNull(peerHandler.streamHandler, peerHandler.otherStreamHandler)
             .firstOrNull { it.isChannelClosed }
-            ?: return peerHandler
-        streamDisconnected(closedStream)
-        return null
-    }
 
     override fun streamActive(stream: StreamHandler) {
         if (!stream.aborted && stream == (stream.getPeerHandler() as SDPeerHandler).getOutboundHandler()) {
