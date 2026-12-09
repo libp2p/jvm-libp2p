@@ -1146,4 +1146,48 @@ class WaggleTest {
         Thread.sleep(500)
         assertThat(b.subscribedPeers).isEmpty()
     }
+
+    @Test
+    fun `closing fails pending calls at once and reports when its cleanup has run`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val closed = try {
+            val pending = a.waggle.subscribers(topic)
+            val closed = a.waggle.closeAsync()
+            // The pending call fails right away, so an application shutting its executor down
+            // later, and dropping that call's task, still sees it end.
+            assertThat(runCatching { pending.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(IllegalStateException::class.java)
+            // The cleanup waits for the event thread.
+            assertThat(closed.isDone).isFalse()
+            closed
+        } finally {
+            release.countDown()
+        }
+        closed.get(5, TimeUnit.SECONDS)
+        assertThat(a.waggle.closeAsync()).isSameAs(closed)
+        waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
+    }
+
+    @Test
+    fun `closing with an executor that refuses the cleanup runs it on the calling thread`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+        eventThread.shutdown()
+        eventThread.awaitTermination(5, TimeUnit.SECONDS)
+
+        val closed = a.waggle.closeAsync()
+
+        assertThat(closed.isDone).isTrue()
+        waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
+        waitFor("b's subscription stream closed") { b.streamFailures.isNotEmpty() }
+    }
 }

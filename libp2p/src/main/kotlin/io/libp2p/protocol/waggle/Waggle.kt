@@ -90,8 +90,8 @@ private const val PIECES_FIELD = 4
  * State lives on a single event thread, and handlers and listeners are called on it, except for
  * what has to be bounded before the event thread sees it. These are atomic or concurrent and also
  * touched from Netty threads or the caller's: the per-connection outbound (queued) and inbound
- * message counters, the open inbound stream counts, the streams awaiting their handshake, and
- * the pending-send counters.
+ * message counters, the open inbound stream counts, the streams awaiting their handshake, the
+ * pending-send counters, and the futures of calls still waiting for the event thread.
  */
 @ExperimentalWaggleApi
 class Waggle private constructor(
@@ -202,6 +202,12 @@ class Waggle private constructor(
 
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
     private val closed = AtomicBoolean(false)
+
+    /** Completed by [closeAsync] once all state is released. */
+    private val closedFuture = CompletableFuture<Unit>()
+
+    /** The futures of API calls whose task has not run yet, which [closeAsync] fails. */
+    private val pendingCalls: MutableSet<CompletableFuture<*>> = ConcurrentHashMap.newKeySet()
 
     /**
      * Open inbound streams per connection, counted on the streams' Netty threads, so the cap does
@@ -397,47 +403,69 @@ class Waggle private constructor(
     }
 
     /**
-     * Closes every Waggle stream and drops all state. The streams close asynchronously; API calls
-     * made after this fail with [IllegalStateException]. Shuts down the event thread if this
-     * instance created it, never an executor the application passed in. Idempotent.
+     * Closes every Waggle stream and drops all state; idempotent, and the same future every time.
+     *
+     * At once: API calls fail with [IllegalStateException] from then on, and so do those still
+     * waiting for the event thread. The future completes once the event thread has released all
+     * state and started closing the streams, which close asynchronously. If the executor refuses
+     * that work, as one the application has already shut down does, it runs on the calling thread
+     * instead, and the future is complete when this returns.
+     *
+     * Shuts down the event thread if this instance created it, never an executor the application
+     * passed in. Before shutting that one down, wait for this future: with `shutdownNow`, the
+     * cleanup may otherwise never run.
      *
      * The instance stays registered on its Host, if it was: inbound Waggle streams are then closed
      * as they arrive.
      */
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+    fun closeAsync(): CompletableFuture<Unit> {
+        if (!closed.compareAndSet(false, true)) return closedFuture
+        // Calls whose task has not run yet: fail them now, as their task might never run.
+        pendingCalls.forEach { it.completeExceptionally(IllegalStateException("Waggle is closed")) }
         try {
-            executor.execute {
-                guarded {
-                    connections.values.forEach { cs ->
-                        cs.cancelTimers()
-                        cs.opening.values.forEach { it.cancel() }
-                        cs.recvOpens.values.forEach { it.cancelled = true }
-                        cs.recvStreams.values.forEach { it.close() }
-                        cs.sendStreams.values.forEach { it.stream.close() }
-                        // The connection may stay up for other protocols, and its close callback,
-                        // which holds this state, skips its cleanup once we are closed.
-                        cs.opening.clear()
-                        cs.recvStreams.clear()
-                        cs.recvOpens.clear()
-                        cs.sendStreams.clear()
-                        cs.reopenAttempts.clear()
-                        cs.peer.connections.clear()
-                        cs.peer.primary = null
-                    }
-                    listeners.clear()
-                    handshaking.forEach { it.close() }
-                    handshaking.clear()
-                    inboundStreamCounts.clear()
-                    connections.clear()
-                    peers.clear()
-                    subscribedTopics.clear()
-                }
-            }
+            executor.execute { releaseAll() }
         } catch (e: RejectedExecutionException) {
-            logger.debug("Waggle event thread already shut down, state not released", e)
+            // No event thread will run it. Its tasks still draining, if any, are dropped since
+            // closed is set, and do not touch the state.
+            logger.debug("Waggle event thread refused the cleanup, running it here", e)
+            releaseAll()
         }
         if (ownsExecutor) executor.shutdown()
+        return closedFuture
+    }
+
+    /** Same as [closeAsync], without waiting for it. */
+    override fun close() {
+        closeAsync()
+    }
+
+    private fun releaseAll() {
+        guarded {
+            connections.values.forEach { cs ->
+                cs.cancelTimers()
+                cs.opening.values.forEach { it.cancel() }
+                cs.recvOpens.values.forEach { it.cancelled = true }
+                cs.recvStreams.values.forEach { it.close() }
+                cs.sendStreams.values.forEach { it.stream.close() }
+                // The connection may stay up for other protocols, and its close callback, which
+                // holds this state, skips its cleanup once we are closed.
+                cs.opening.clear()
+                cs.recvStreams.clear()
+                cs.recvOpens.clear()
+                cs.sendStreams.clear()
+                cs.reopenAttempts.clear()
+                cs.peer.connections.clear()
+                cs.peer.primary = null
+            }
+            listeners.clear()
+            handshaking.forEach { it.close() }
+            handshaking.clear()
+            inboundStreamCounts.clear()
+            connections.clear()
+            peers.clear()
+            subscribedTopics.clear()
+        }
+        closedFuture.complete(Unit)
     }
 
     // ---- libp2p wiring ------------------------------------------------------------------------
@@ -914,6 +942,14 @@ class Waggle private constructor(
     private fun <T> submit(block: () -> T): CompletableFuture<T> {
         val result = CompletableFuture<T>()
         val closedException = { IllegalStateException("Waggle is closed") }
+        // Tracked until done, so that closeAsync can fail it if its task never runs. Checked after
+        // adding: closeAsync sets closed before it fails what it finds, so one of us fails it.
+        pendingCalls += result
+        result.whenComplete { _, _ -> pendingCalls -= result }
+        if (closed.get()) {
+            result.completeExceptionally(closedException())
+            return result
+        }
         try {
             executor.execute {
                 if (closed.get()) {
