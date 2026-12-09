@@ -23,8 +23,9 @@ class TestLogAppender :
     val logs: MutableList<LogEvent> = CopyOnWriteArrayList()
 
     fun install(): TestLogAppender {
-        (LogManager.getRootLogger() as Logger).addAppender(this)
+        // Started before it is attached: log4j drops an event that reaches a non-started appender.
         start()
+        (LogManager.getRootLogger() as Logger).addAppender(this)
         return this
     }
 
