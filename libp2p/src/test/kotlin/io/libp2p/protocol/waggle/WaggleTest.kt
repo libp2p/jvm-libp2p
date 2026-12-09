@@ -19,6 +19,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.time.Duration
+import java.util.Random
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -31,10 +32,26 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class WaggleTest {
     private val topic = "test-topic".toByteArray()
     private val hostFactory = HostFactory().also { it.muxLogLevel = null }
+
+    /**
+     * Every host gets the next port of one counter shared by all tests. HostFactory alone starts
+     * each test at a random port, and with this many tests one would sooner or later land on a
+     * port an earlier test has just released, which the OS may refuse for a while.
+     */
+    private fun createHost(): TestHost {
+        hostFactory.tcpPort = nextPort.getAndIncrement()
+        return hostFactory.createHost()
+    }
+
+    companion object {
+        /** Below the macOS and Linux ephemeral port ranges. */
+        private val nextPort = AtomicInteger(20_000 + Random().nextInt(10_000))
+    }
 
     private class Message(val peer: PeerId, val objectId: ByteArray, val metadata: ByteArray?, val pieces: ByteArray?)
 
@@ -77,7 +94,7 @@ class WaggleTest {
             })
             hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), waggle)
             hostFactory.hostBuilderModifier = hostModifier
-            host = hostFactory.createHost()
+            host = createHost()
             hostFactory.hostBuilderModifier = {}
         }
 
@@ -282,7 +299,7 @@ class WaggleTest {
             CompletableFuture.completedFuture(Unit)
         }
         hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), halfCloser)
-        val remote = hostFactory.createHost()
+        val remote = createHost()
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10), maxReopenAttempts = 1))
         a.host.host.network.connect(remote.peerId, remote.listenAddress).get(5, TimeUnit.SECONDS)
 
@@ -805,7 +822,7 @@ class WaggleTest {
     fun `a peer that does not speak Waggle is reported once and not retried`() {
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10)))
         hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify())
-        val other = hostFactory.createHost()
+        val other = createHost()
         a.host.host.network.connect(other.peerId, other.listenAddress).get(5, TimeUnit.SECONDS)
 
         a.subscribe()
@@ -880,5 +897,38 @@ class WaggleTest {
         assertThat(waggleFrameSize(3, null, null)).isEqualTo(5L)
         // Two arrays near the Int limit add up past it without wrapping negative.
         assertThat(waggleFrameSize(1, Int.MAX_VALUE, Int.MAX_VALUE)).isGreaterThan(Int.MAX_VALUE.toLong() * 2)
+    }
+
+    @Test
+    fun `closing the connection while a subscription stream negotiates reports nothing`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        val conn = a.connect(b)
+        waitFor("b sees the connection") { b.host.host.network.connections.size == 1 }
+
+        // On a's event thread, right behind the subscribe that starts opening the stream.
+        val subscribed = a.waggle.subscribe(topic) { _, _, _, _, _ -> }
+        eventThread.execute { conn.close() }
+        subscribed.get(5, TimeUnit.SECONDS)
+        conn.closeFuture().get(5, TimeUnit.SECONDS)
+        Thread.sleep(500)
+
+        // The connection's close is handled before the stream's failure, which then finds the
+        // connection gone: like every other stream of a closed connection, it is not reported.
+        assertThat(a.streamFailures).isEmpty()
+    }
+
+    @Test
+    fun `a send whose message cannot be built frees its pending slot`() {
+        val a = Node(WaggleConfig(maxPendingSends = 1))
+        a.waggle.beforeSendBuild = { throw IllegalStateException("build failure") }
+
+        assertThat(runCatching { a.waggle.send(topic, PeerId.random(), byteArrayOf(1), null, null) }.exceptionOrNull())
+            .hasMessage("build failure")
+        a.waggle.beforeSendBuild = null
+
+        // With one slot, a leaked one would turn this into a QueueFullException.
+        assertThat(a.trySend(PeerId.random(), byteArrayOf(1))).isInstanceOf(PeerNotSubscribedException::class.java)
     }
 }
