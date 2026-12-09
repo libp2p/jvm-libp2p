@@ -15,6 +15,10 @@ import io.libp2p.protocol.Identify
 import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
 import io.libp2p.tools.HostFactory
 import io.libp2p.tools.TestHost
+import io.libp2p.transport.implementation.P2PChannelOverNetty
+import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelInboundHandlerAdapter
+import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -139,6 +143,52 @@ class WaggleTest {
         fun trySend(to: PeerId, pieces: ByteArray): Throwable? =
             runCatching { waggle.send(topic, to, byteArrayOf(1), null, pieces).get(5, TimeUnit.SECONDS) }
                 .exceptionOrNull()?.cause
+    }
+
+    /**
+     * Once armed, holds unread whatever the remote sends on each stream it opens to this host, so
+     * multistream negotiation on it cannot finish until [release].
+     */
+    private class NegotiationHold {
+        private val armed = AtomicBoolean(false)
+        private val released = CompletableFuture<Unit>()
+        val heldStreams = AtomicInteger()
+
+        val modifier: Builder.() -> Unit = {
+            debug {
+                streamPreHandler.addHandler { stream ->
+                    if (armed.get() && !released.isDone && !stream.isInitiator) {
+                        heldStreams.incrementAndGet()
+                        (stream as P2PChannelOverNetty).nettyChannel.pipeline().addFirst(HoldReads(released))
+                    }
+                }
+            }
+        }
+
+        fun arm() = armed.set(true)
+
+        fun release() = released.complete(Unit)
+
+        private class HoldReads(private val released: CompletableFuture<Unit>) : ChannelInboundHandlerAdapter() {
+            /** Both only touched on the stream's Netty thread. */
+            private val held = ArrayList<Any>()
+            private var open = false
+
+            override fun handlerAdded(ctx: ChannelHandlerContext) {
+                released.thenRun {
+                    ctx.executor().execute {
+                        open = true
+                        // A stream closed meanwhile takes nothing more.
+                        if (ctx.channel().isActive) held.forEach { ctx.fireChannelRead(it) } else held.forEach { ReferenceCountUtil.release(it) }
+                        held.clear()
+                    }
+                }
+            }
+
+            override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
+                if (open) ctx.fireChannelRead(msg) else held += msg
+            }
+        }
     }
 
     @AfterEach
@@ -835,14 +885,21 @@ class WaggleTest {
 
     @Test
     fun `unsubscribing while the stream is still opening never sends the handshake`() {
+        val hold = NegotiationHold()
         val a = Node()
-        val b = Node()
+        val b = Node(hostModifier = hold.modifier)
         a.connect(b)
 
-        // Back to back on the event thread: the unsubscribe runs while the stream negotiates.
-        val subscribed = a.waggle.subscribe(topic) { _, _, _, _, _ -> }
-        a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
-        subscribed.get(5, TimeUnit.SECONDS)
+        // b does not answer multistream until released, so the unsubscribe surely runs while the
+        // stream negotiates.
+        hold.arm()
+        try {
+            a.waggle.subscribe(topic) { _, _, _, _, _ -> }.get(5, TimeUnit.SECONDS)
+            waitFor("b holds the stream") { hold.heldStreams.get() == 1 }
+            a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
+        } finally {
+            hold.release()
+        }
 
         Thread.sleep(500)
         assertThat(b.subscribedPeers).isEmpty()
@@ -901,17 +958,22 @@ class WaggleTest {
 
     @Test
     fun `closing the connection while a subscription stream negotiates reports nothing`() {
-        val eventThread = eventThread()
-        val a = Node(executor = eventThread)
-        val b = Node()
+        val hold = NegotiationHold()
+        val a = Node()
+        val b = Node(hostModifier = hold.modifier)
         val conn = a.connect(b)
         waitFor("b sees the connection") { b.host.host.network.connections.size == 1 }
 
-        // On a's event thread, right behind the subscribe that starts opening the stream.
-        val subscribed = a.waggle.subscribe(topic) { _, _, _, _, _ -> }
-        eventThread.execute { conn.close() }
-        subscribed.get(5, TimeUnit.SECONDS)
-        conn.closeFuture().get(5, TimeUnit.SECONDS)
+        // b does not answer multistream until released, so the connection surely closes while
+        // the stream negotiates.
+        hold.arm()
+        try {
+            a.waggle.subscribe(topic) { _, _, _, _, _ -> }.get(5, TimeUnit.SECONDS)
+            waitFor("b holds the stream") { hold.heldStreams.get() == 1 }
+            conn.close().get(5, TimeUnit.SECONDS)
+        } finally {
+            hold.release()
+        }
         Thread.sleep(500)
 
         // The connection's close is handled before the stream's failure, which then finds the
