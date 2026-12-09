@@ -37,10 +37,10 @@ import java.util.concurrent.TimeUnit
  * ```
  * (cd libp2p/src/test/rust/waggle-peer && cargo build --release)
  * WAGGLE_RUST_PEER=$PWD/libp2p/src/test/rust/waggle-peer/target/release/waggle-peer \
- *   ./gradlew :libp2p:test --tests "io.libp2p.protocol.waggle.WaggleRustInteropTest" --rerun-tasks
+ *   ./gradlew :libp2p:test --tests "io.libp2p.protocol.waggle.WaggleRustInteropTest"
  * ```
- * Keep `--rerun-tasks`: Gradle does not see WAGGLE_RUST_PEER, so without it a run with the
- * variable set can replay an earlier result in which these tests were skipped.
+ * The test task declares WAGGLE_RUST_PEER and the binary as inputs, so Gradle reruns these tests
+ * when either changes instead of replaying a result in which they were skipped.
  */
 @EnabledIfEnvironmentVariable(named = "WAGGLE_RUST_PEER", matches = ".+")
 class WaggleRustInteropTest {
