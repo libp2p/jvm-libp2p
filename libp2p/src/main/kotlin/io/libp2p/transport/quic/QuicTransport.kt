@@ -91,6 +91,24 @@ class QuicTransport(
     )
 
     /**
+     * Handles an exception raised on an inbound connection before its handshake completed.
+     */
+    internal fun onInboundHandshakeException(ctx: ChannelHandlerContext, cause: Throwable) {
+        if (cause.findCauseOfType(QuicException::class)?.error() != null) {
+            // quiche mapped the failure to a QUIC transport error, which a peer can trigger at will
+            // (e.g. an Initial we cannot decrypt), so QuicConnectionExceptionHandler logs it at
+            // debug and closes. That includes TLS_FAIL: a local BoringSSL problem also shows up as
+            // TLS_FAIL, but any peer can cause one with a bad certificate, and logging it higher
+            // would let a remote spam our logs. A QuicException without a transport error is an
+            // internal quiche error and, like any other failure, is logged at error below.
+            ctx.fireExceptionCaught(cause)
+        } else {
+            logger.error("An error during handshake", cause)
+            ctx.close()
+        }
+    }
+
+    /**
      * Routes a completed inbound (server-side) handshake, applying the hole-punch identity guard
      * before the connection is exposed to application handlers. Extracted from the channelActive
      * handler in [serverTransportBuilder] so the reject-before-exposure guarantee is testable without
@@ -580,13 +598,7 @@ class QuicTransport(
 
                             @Deprecated("Deprecated in Java")
                             override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-                                if (cause.hasCauseOfType(QuicException::class)) {
-                                    // Remote-triggered: QuicConnectionExceptionHandler logs and closes.
-                                    ctx.fireExceptionCaught(cause)
-                                } else {
-                                    logger.error("An error during handshake", cause)
-                                    ctx.close()
-                                }
+                                onInboundHandshakeException(ctx, cause)
                             }
                         }
                     )
