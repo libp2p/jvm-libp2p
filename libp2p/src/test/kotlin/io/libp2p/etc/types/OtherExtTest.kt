@@ -47,6 +47,18 @@ class OtherExtTest {
         assertThat(noThrow { withIo.hasCauseOfType(UnsupportedOperationException::class) }).isFalse()
     }
 
+    @Test
+    fun `causal chain can be iterated more than once`() {
+        val a = RuntimeException("a")
+        val b = IllegalStateException("b")
+        a.initCause(b)
+        b.initCause(a)
+        val chain = noThrow { a.causalChain() }
+
+        assertThat(noThrow { chain.toList() }).containsExactly(a, b)
+        assertThat(noThrow { chain.toList() }).containsExactly(a, b)
+    }
+
     // An exception thrown here may reference the cause loop, which hangs Gradle's test failure
     // reporting, so fail with its description only.
     private fun <T> noThrow(block: () -> T): T =

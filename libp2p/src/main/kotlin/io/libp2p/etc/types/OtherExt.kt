@@ -45,9 +45,14 @@ fun <T> defer(f: (Deferrable) -> T): T {
  * This throwable followed by its causes. Unlike Guava's Throwables.getCausalChain, a cause loop
  * (possible through initCause) does not throw: the chain stops before the first repeated throwable.
  */
-private fun Throwable.causalChain(): Sequence<Throwable> {
+internal fun Throwable.causalChain(): Sequence<Throwable> = sequence {
+    // Created per iteration, so the sequence can be iterated more than once.
     val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
-    return generateSequence(this) { it.cause }.takeWhile { seen.add(it) }
+    var current: Throwable? = this@causalChain
+    while (current != null && seen.add(current)) {
+        yield(current)
+        current = current.cause
+    }
 }
 
 fun <T : Throwable> Throwable.hasCauseOfType(clazz: KClass<T>) =
