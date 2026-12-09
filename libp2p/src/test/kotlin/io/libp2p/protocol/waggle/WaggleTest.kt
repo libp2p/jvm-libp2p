@@ -3,13 +3,16 @@
 
 package io.libp2p.protocol.waggle
 
+import com.google.protobuf.ByteString
 import io.libp2p.core.Connection
+import io.libp2p.core.ConnectionClosedException
 import io.libp2p.core.NoSuchRemoteProtocolException
 import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.core.dsl.Builder
 import io.libp2p.core.multistream.ProtocolBinding
 import io.libp2p.protocol.Identify
+import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
 import io.libp2p.tools.HostFactory
 import io.libp2p.tools.TestHost
 import org.assertj.core.api.Assertions.assertThat
@@ -27,6 +30,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class WaggleTest {
     private val topic = "test-topic".toByteArray()
@@ -344,11 +348,12 @@ class WaggleTest {
     @Test
     fun `an inbound stream that never sends its handshake is closed`() {
         val a = Node()
-        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofMillis(200)))
+        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofSeconds(3)))
         a.connect(b)
-        // Open a /waggle/1.0 stream to b and say nothing.
+        // Open a /waggle/1.0 stream to b and say nothing. Still open well before the deadline: b,
+        // not a, closes it, and not at once.
         val stream = a.openSilentStream(b)
-        Thread.sleep(100)
+        Thread.sleep(200)
         assertThat(stream.closeFuture().isDone).isFalse()
 
         waitFor("silent stream closed") { stream.closeFuture().isDone }
@@ -525,6 +530,8 @@ class WaggleTest {
         assertThat(runCatching { a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
             .isInstanceOf(IllegalStateException::class.java)
         assertThat(a.trySend(b.peerId, byteArrayOf(1))).isInstanceOf(IllegalStateException::class.java)
+        // Closed comes first, before the size check.
+        assertThat(a.trySend(b.peerId, ByteArray(100_000))).isInstanceOf(IllegalStateException::class.java)
         // An executor the application passed in is the application's to shut down.
         assertThat(eventThread.isShutdown).isFalse()
     }
@@ -718,19 +725,27 @@ class WaggleTest {
 
     @Test
     fun `the inbound stream cap and handshake deadline hold while the event thread is busy`() {
-        val eventThread = eventThread()
         val a = Node()
-        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 2, handshakeTimeout = Duration.ofMillis(500)), eventThread)
+        // One remote for the cap, with a deadline far off, and one for the deadline.
+        val capped = eventThread()
+        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 2, handshakeTimeout = Duration.ofMinutes(1)), capped)
+        val timed = eventThread()
+        val c = Node(WaggleConfig(handshakeTimeout = Duration.ofMillis(300)), timed)
         a.connect(b)
+        a.connect(c)
 
-        // b's event thread stays held, as by a slow topic handler, for the whole test.
+        // Both event threads stay held, as by a slow topic handler, for the whole test.
         val release = CountDownLatch(1)
-        eventThread.execute { release.await() }
-        val streams = (1..5).map { a.openSilentStream(b) }
+        capped.execute { release.await() }
+        timed.execute { release.await() }
 
-        waitFor("the streams over the cap closed") { streams.count { it.closeFuture().isDone } >= 3 }
-        assertThat(streams.count { it.closeFuture().isDone }).isEqualTo(3)
-        waitFor("the others closed at their handshake deadline") { streams.all { it.closeFuture().isDone } }
+        val toB = (1..5).map { a.openSilentStream(b) }
+        waitFor("the streams over the cap closed") { toB.count { it.closeFuture().isDone } >= 3 }
+        Thread.sleep(200)
+        assertThat(toB.count { it.closeFuture().isDone }).isEqualTo(3)
+
+        val toC = (1..2).map { a.openSilentStream(c) }
+        waitFor("the silent streams closed at their handshake deadline") { toC.all { it.closeFuture().isDone } }
         release.countDown()
     }
 
@@ -767,11 +782,11 @@ class WaggleTest {
     @Test
     fun `a subscription stream that failed to open for another reason than the protocol is retried`() {
         // b resets every stream a opens, before multistream negotiation can finish.
-        var resetting = true
+        val resetting = AtomicBoolean(true)
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)))
         val b = Node(
             hostModifier = {
-                debug { streamPreHandler.addHandler { stream -> if (resetting && !stream.isInitiator) stream.close() } }
+                debug { streamPreHandler.addHandler { stream -> if (resetting.get() && !stream.isInitiator) stream.close() } }
             }
         )
         a.connect(b)
@@ -779,8 +794,10 @@ class WaggleTest {
 
         waitFor("the failed open is reported") { a.streamFailures.isNotEmpty() }
         assertThat(a.streamFailures.first()).isTrue()
-        assertThat(a.streamFailureCauses.first()).isNotNull()
-        resetting = false
+        // The same exception type a closing connection gives, which is why retrying keys off the
+        // connection's state, not the exception.
+        assertThat(a.streamFailureCauses.first()).isInstanceOf(ConnectionClosedException::class.java)
+        resetting.set(false)
         waitFor("subscribed after a retry") { b.subscribedPeers.size == 1 }
     }
 
@@ -849,5 +866,19 @@ class WaggleTest {
         repeat(2) {
             assertThat(a.trySend(PeerId.random(), byteArrayOf(1))).isInstanceOf(RejectedExecutionException::class.java)
         }
+    }
+
+    @Test
+    fun `the frame size is computed without overflow`() {
+        // Matches what protobuf serializes.
+        val msg = ObjectPieces.newBuilder()
+            .setObjectID(ByteString.copyFrom(ByteArray(3)))
+            .setPiecesMetadata(ByteString.copyFrom(ByteArray(200)))
+            .setPieces(ByteString.copyFrom(ByteArray(70_000)))
+            .build()
+        assertThat(waggleFrameSize(3, 200, 70_000)).isEqualTo(msg.serializedSize.toLong())
+        assertThat(waggleFrameSize(3, null, null)).isEqualTo(5L)
+        // Two arrays near the Int limit add up past it without wrapping negative.
+        assertThat(waggleFrameSize(1, Int.MAX_VALUE, Int.MAX_VALUE)).isGreaterThan(Int.MAX_VALUE.toLong() * 2)
     }
 }

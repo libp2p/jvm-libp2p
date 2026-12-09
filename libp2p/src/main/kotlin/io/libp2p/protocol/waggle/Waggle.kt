@@ -105,8 +105,8 @@ class Waggle private constructor(
      * Runs on [executor], which has to be single threaded. [close] leaves it running. Waggle
      * cancels its timers on [close] and when a connection goes away; unless [executor] removes
      * cancelled tasks from its queue (`ScheduledThreadPoolExecutor.removeOnCancelPolicy`), a
-     * cancelled timer keeps the state it refers to reachable until it would have fired, up to
-     * `reopenMaxBackoff` or `handshakeTimeout`.
+     * cancelled reopen timer keeps the state it refers to reachable until it would have fired, up
+     * to `reopenMaxBackoff`. (Handshake timeouts run on the streams' Netty event loops instead.)
      */
     constructor(config: WaggleConfig, executor: ScheduledExecutorService) : this(config, executor, false)
 
@@ -153,8 +153,10 @@ class Waggle private constructor(
             reopenTimers.values.forEach { it.cancel(false) }
             reopenTimers.clear()
         }
-        var queuedMessages = 0
-        var queuedBytes = 0L
+
+        /** Messages, and bytes, handed to this connection's streams and not yet written. Released from Netty threads too. */
+        val queuedMessages = AtomicInteger()
+        val queuedBytes = AtomicLong()
 
         /** Messages read from this connection and not yet handled. Also touched from Netty threads. */
         val inboundMessages = AtomicInteger()
@@ -258,39 +260,45 @@ class Waggle private constructor(
         metadata: ByteArray?,
         pieces: ByteArray?
     ): CompletableFuture<Unit> {
+        if (closed.get()) return failedFuture(IllegalStateException("Waggle is closed"))
         // Size and pending bound first, on the calling thread, before we copy and hold anything.
-        val size = frameSize(objectId, metadata, pieces)
+        val size = waggleFrameSize(objectId.size, metadata?.size, pieces?.size)
         if (size > config.maxFrameSize) {
             return failedFuture(IllegalArgumentException("frame of $size bytes exceeds maxFrameSize ${config.maxFrameSize}"))
         }
         if (!reservePendingSend(size)) return failedFuture(QueueFullException())
         // Built here, not on the event thread: ByteString.copyFrom copies, and the caller may reuse
-        // its buffers once we return.
-        val t = WBytes(topic.copyOf())
-        val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
-        metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
-        pieces?.also { builder.pieces = ByteString.copyFrom(it) }
-        val msg = builder.build()
+        // its buffers once we return. Up to the submit below, a throw must release the reservation.
+        val t: WBytes
+        val msg: ObjectPieces
+        try {
+            t = WBytes(topic.copyOf())
+            val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
+            metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
+            pieces?.also { builder.pieces = ByteString.copyFrom(it) }
+            msg = builder.build()
+        } catch (e: Throwable) {
+            releasePendingSend(size)
+            throw e
+        }
         val written = CompletableFuture<Unit>()
         submit {
             val (cs, sendStream) = peers[peer]?.sendStream(t) ?: throw PeerNotSubscribedException()
-            if (cs.queuedMessages >= config.maxQueuedMessagesPerConnection ||
-                cs.queuedBytes + size > config.maxQueuedBytesPerConnection
+            // Only the event thread adds, so checking first and adding after cannot overshoot.
+            if (cs.queuedMessages.get() >= config.maxQueuedMessagesPerConnection ||
+                cs.queuedBytes.get() + size > config.maxQueuedBytesPerConnection
             ) {
                 throw QueueFullException()
             }
             // The budget is released by the write's own future, which completes in every case,
             // including a stream that closed before our cleanup removed it from sendStreams.
             val future = sendStream.write(msg)
-            cs.queuedMessages++
-            cs.queuedBytes += size
+            cs.queuedMessages.incrementAndGet()
+            cs.queuedBytes.addAndGet(size)
             future.addListener { result ->
-                val release: () -> Unit = {
-                    cs.queuedMessages--
-                    cs.queuedBytes -= size
-                }
-                // On the event thread, where the counters live; also if that task is refused.
-                onEventThread(ifClosed = release, block = release)
+                // Right here, on the stream's Netty thread: the counters are atomic.
+                cs.queuedMessages.decrementAndGet()
+                cs.queuedBytes.addAndGet(-size)
                 if (result.isSuccess) {
                     written.complete(Unit)
                 } else {
@@ -309,15 +317,9 @@ class Waggle private constructor(
         return written
     }
 
-    /** The serialized size of the ObjectPieces [send] builds, without building it. */
-    private fun frameSize(objectId: ByteArray, metadata: ByteArray?, pieces: ByteArray?): Int =
-        CodedOutputStream.computeByteArraySize(OBJECT_ID_FIELD, objectId) +
-            (metadata?.let { CodedOutputStream.computeByteArraySize(PIECES_METADATA_FIELD, it) } ?: 0) +
-            (pieces?.let { CodedOutputStream.computeByteArraySize(PIECES_FIELD, it) } ?: 0)
-
-    private fun reservePendingSend(size: Int): Boolean {
+    private fun reservePendingSend(size: Long): Boolean {
         val messages = pendingSends.incrementAndGet()
-        val bytes = pendingSendBytes.addAndGet(size.toLong())
+        val bytes = pendingSendBytes.addAndGet(size)
         if (messages > config.maxPendingSends || bytes > config.maxPendingSendBytes) {
             releasePendingSend(size)
             return false
@@ -325,9 +327,9 @@ class Waggle private constructor(
         return true
     }
 
-    private fun releasePendingSend(size: Int) {
+    private fun releasePendingSend(size: Long) {
         pendingSends.decrementAndGet()
-        pendingSendBytes.addAndGet(-size.toLong())
+        pendingSendBytes.addAndGet(-size)
     }
 
     private fun <T> failedFuture(e: Throwable) = CompletableFuture<T>().also { it.completeExceptionally(e) }
@@ -410,6 +412,12 @@ class Waggle private constructor(
         stream.closeFuture().thenRun {
             count.decrementAndGet()
             handshaking -= stream
+        }
+        // close() may have run its cleanup since the check above, and so missed this stream.
+        if (closed.get()) {
+            stream.close()
+            inboundStreamCounts.remove(stream.connection, count)
+            return CompletableFuture.completedFuture(Unit)
         }
         stream.pushHandler(LimitedProtobufVarint32FrameDecoder(config.maxFrameSize))
         stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
@@ -661,7 +669,9 @@ class Waggle private constructor(
      */
     private fun recvStreamOpenFailed(cs: ConnState, topic: WBytes, error: Throwable) {
         if (connections[cs.connection] !== cs) return
-        if (error.hasCauseOfType(NoSuchRemoteProtocolException::class)) {
+        // A closing connection is final too. Its state, not the exception, tells: a stream reset
+        // during negotiation fails with the same ConnectionClosedException, and is worth a retry.
+        if (error.hasCauseOfType(NoSuchRemoteProtocolException::class) || cs.connection.closeFuture().isDone) {
             notifyStreamFailed(cs, topic, error, false)
         } else if (wantsRecvStream(cs, topic)) {
             reopenRecvStream(cs, topic, error)
@@ -872,3 +882,15 @@ private fun defaultExecutor(): ScheduledExecutorService =
             executeExistingDelayedTasksAfterShutdownPolicy = false
             continueExistingPeriodicTasksAfterShutdownPolicy = false
         }
+
+/**
+ * The serialized size of an ObjectPieces with fields of these lengths (null: absent), computed as
+ * a Long: two arrays near the Int limit would wrap an Int sum negative.
+ */
+internal fun waggleFrameSize(objectIdSize: Int, metadataSize: Int?, piecesSize: Int?): Long {
+    fun field(number: Int, length: Int): Long =
+        CodedOutputStream.computeTagSize(number).toLong() + CodedOutputStream.computeUInt32SizeNoTag(length) + length
+    return field(OBJECT_ID_FIELD, objectIdSize) +
+        (metadataSize?.let { field(PIECES_METADATA_FIELD, it) } ?: 0L) +
+        (piecesSize?.let { field(PIECES_FIELD, it) } ?: 0L)
+}
