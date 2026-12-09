@@ -1,5 +1,6 @@
 package io.libp2p.pubsub.gossip
 
+import io.libp2p.core.Connection
 import io.libp2p.core.InternalErrorException
 import io.libp2p.core.PeerId
 import io.libp2p.core.multiformats.Multiaddr
@@ -114,6 +115,12 @@ open class GossipRouter(
     val fanout: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val mesh: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val eventBroadcaster = GossipRouterEventBroadcaster()
+
+    /**
+     * Invoked on the event thread once a peer has been dropped, after both of its streams have been
+     * asked to close, with the connection which carried the peer's inbound stream if it had one
+     */
+    internal var peerDroppedHandler: (PeerId, Connection?) -> Unit = { _, _ -> }
 
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
 
@@ -241,6 +248,8 @@ open class GossipRouter(
     private fun isConnected(peerId: PeerId) = peers.any { it.peerId == peerId }
 
     override fun onPeerDisconnected(peer: PeerHandler) {
+        // ahead of the listeners, so that one throwing doesn't leave us without an outbound stream
+        peerDroppedHandler(peer.peerId, peer.getInboundHandler()?.stream?.connection)
         eventBroadcaster.notifyDisconnected(peer.peerId)
         super.onPeerDisconnected(peer)
     }

@@ -25,7 +25,11 @@ class Gossip @JvmOverloads constructor(
     private val logger = LoggerFactory.getLogger(Gossip::class.java)
 
     private val outboundStreams = SingleOutboundStreamPerPeer { conn ->
-        conn.muxerSession().createStream(listOf(this)).stream
+        conn.muxerSession().createStream(listOf(this)).controller
+    }
+
+    init {
+        router.peerDroppedHandler = outboundStreams::reopenStream
     }
 
     fun updateTopicScoreParams(scoreParams: Map<String, GossipTopicScoreParams>) {
@@ -68,7 +72,11 @@ class Gossip @JvmOverloads constructor(
 
     override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
         logger.trace("Gossip initChannel - selected protocol: {}", selectedProtocol)
-        router.addPeerWithDebugHandler(ch as Stream, debugGossipHandler)
+        val stream = ch as Stream
+        if (stream.isInitiator) {
+            outboundStreams.streamReady(stream.remotePeerId())
+        }
+        router.addPeerWithDebugHandler(stream, debugGossipHandler)
         return CompletableFuture.completedFuture(Unit)
     }
 }
