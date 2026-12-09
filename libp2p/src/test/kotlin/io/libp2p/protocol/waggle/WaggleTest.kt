@@ -101,6 +101,15 @@ class WaggleTest {
             waggle.send(t, to.peerId, byteArrayOf(objectId.toByte()), metadata, pieces).get(5, TimeUnit.SECONDS)
         }
 
+        /**
+         * Opens a /waggle/1.0 stream to [other] and says nothing on it. Through the connection's muxer,
+         * not ProtocolBinding.dial: that would pick our own Waggle binding, which closes the stream.
+         */
+        fun openSilentStream(other: Node): Stream {
+            val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch as Stream) }
+            return connect(other).muxerSession().createStream(silent).controller.get(5, TimeUnit.SECONDS)
+        }
+
         fun trySend(to: PeerId, pieces: ByteArray): Throwable? =
             runCatching { waggle.send(topic, to, byteArrayOf(1), null, pieces).get(5, TimeUnit.SECONDS) }
                 .exceptionOrNull()?.cause
@@ -333,8 +342,9 @@ class WaggleTest {
         val b = Node(WaggleConfig(handshakeTimeout = Duration.ofMillis(200)))
         a.connect(b)
         // Open a /waggle/1.0 stream to b and say nothing.
-        val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch) }
-        val stream = silent.dial(a.host.host, b.peerId, b.host.listenAddress).stream.get(5, TimeUnit.SECONDS)
+        val stream = a.openSilentStream(b)
+        Thread.sleep(100)
+        assertThat(stream.closeFuture().isDone).isFalse()
 
         waitFor("silent stream closed") { stream.closeFuture().isDone }
         assertThat(b.subscribedPeers).isEmpty()
@@ -488,8 +498,7 @@ class WaggleTest {
         // One stream completes its handshake, another closes before sending one.
         a.subscribe()
         waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
-        val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch) }
-        silent.dial(a.host.host, b.peerId, b.host.listenAddress).stream.get(5, TimeUnit.SECONDS).close()
+        a.openSilentStream(b).close()
 
         waitFor("no timer left") { eventThread.queue.isEmpty() }
     }
@@ -693,5 +702,23 @@ class WaggleTest {
         waitFor("a's reopen is pending again") { a.streamFailures.size == 2 && eventThread.queue.isNotEmpty() }
         a.waggle.close()
         waitFor("the timer went with close") { eventThread.queue.isEmpty() }
+    }
+
+    @Test
+    fun `the inbound stream cap and handshake deadline hold while the event thread is busy`() {
+        val eventThread = eventThread()
+        val a = Node()
+        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 2, handshakeTimeout = Duration.ofMillis(500)), eventThread)
+        a.connect(b)
+
+        // b's event thread stays held, as by a slow topic handler, for the whole test.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val streams = (1..5).map { a.openSilentStream(b) }
+
+        waitFor("the streams over the cap closed") { streams.count { it.closeFuture().isDone } >= 3 }
+        assertThat(streams.count { it.closeFuture().isDone }).isEqualTo(3)
+        waitFor("the others closed at their handshake deadline") { streams.all { it.closeFuture().isDone } }
+        release.countDown()
     }
 }
