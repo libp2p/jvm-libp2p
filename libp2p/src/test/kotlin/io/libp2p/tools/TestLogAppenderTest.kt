@@ -21,4 +21,18 @@ class TestLogAppenderTest {
         assertThat(config.appenders).isEqualTo(appendersBefore)
         assertThat(config.rootLogger.appenders).isEqualTo(rootAppendersBefore)
     }
+
+    @Test
+    fun `overlapping instances each capture events and closing one keeps the other`() {
+        val logger = LogManager.getLogger(TestLogAppenderTest::class.java)
+
+        TestLogAppender().install().use { outer ->
+            TestLogAppender().install().use { inner ->
+                logger.warn("both")
+                assertThat(inner.logs.map { it.message.formattedMessage }).containsExactly("both")
+            }
+            logger.warn("outer only")
+            assertThat(outer.logs.map { it.message.formattedMessage }).containsExactly("both", "outer only")
+        }
+    }
 }

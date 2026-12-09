@@ -7,8 +7,14 @@ import org.apache.logging.log4j.core.Logger
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.AbstractConfiguration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
-class TestLogAppender : AbstractAppender("test", null, null, false, null), AutoCloseable {
+// log4j matches appenders by name, so each instance gets its own: a second instance with the same
+// name would not be attached to the root logger while the first is, and uninstalling either would
+// detach both.
+class TestLogAppender :
+    AbstractAppender("test-" + nextId.incrementAndGet(), null, null, false, null),
+    AutoCloseable {
     // Appended from whichever thread logs (e.g. Netty event loops) while tests read it.
     val logs: MutableList<LogEvent> = CopyOnWriteArrayList()
 
@@ -40,5 +46,9 @@ class TestLogAppender : AbstractAppender("test", null, null, false, null), AutoC
 
     override fun append(event: LogEvent) {
         logs += event.toImmutable()
+    }
+
+    private companion object {
+        val nextId = AtomicLong()
     }
 }
