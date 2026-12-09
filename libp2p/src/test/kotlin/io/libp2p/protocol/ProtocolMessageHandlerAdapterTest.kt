@@ -1,6 +1,7 @@
 package io.libp2p.protocol
 
 import io.libp2p.core.Stream
+import io.libp2p.tools.EchoProtocol
 import io.mockk.every
 import io.mockk.mockk
 import io.netty.buffer.ByteBuf
@@ -48,14 +49,48 @@ class ProtocolMessageHandlerAdapterTest {
             }
         )
 
-    private fun pingResponder(stream: Stream) =
-        ProtocolMessageHandlerAdapter(stream, RecordingPingResponder())
-
-    /** The ping responder, recording the exceptions reported to it. */
-    private inner class RecordingPingResponder : ProtocolMessageHandler<ByteBuf> by PingProtocol().PingResponder() {
+    /** Wraps a handler to record the exceptions reported to it. */
+    private inner class Recording(handler: ProtocolMessageHandler<ByteBuf>) : ProtocolMessageHandler<ByteBuf> by handler {
         override fun onException(cause: Throwable?) {
             exceptions += cause
         }
+    }
+
+    private fun pingResponder() = PingProtocol().PingResponder()
+    private fun echoResponder() = EchoProtocol().EchoResponder()
+
+    /** Checks that [responder] echoes a copy, which a write completing right away releases. */
+    private fun assertEchoesCopyWrittenRightAway(responder: ProtocolMessageHandler<ByteBuf>) {
+        val msg = PooledLikeBuffer()
+        val written = mutableListOf<ByteBuf>()
+        val stream = mockk<Stream>(relaxed = true)
+        every { stream.writeAndFlush(any()) } answers { written += firstArg<ByteBuf>().also { it.release() } }
+
+        EmbeddedChannel(ProtocolMessageHandlerAdapter(stream, Recording(responder))).writeInbound(msg)
+
+        assertThat(written.single()).isNotSameAs(msg)
+        assertThat(written.single().refCnt()).isEqualTo(0)
+        assertThat(msg.refCnt()).isEqualTo(0)
+        assertThat(msg.inPool).isTrue()
+        assertThat(exceptions).isEmpty()
+    }
+
+    /** Checks that [responder] echoes a copy, which a write completing later owns. */
+    private fun assertEchoesCopyWrittenLater(responder: ProtocolMessageHandler<ByteBuf>) {
+        val msg = PooledLikeBuffer()
+        val pendingWrites = mutableListOf<ByteBuf>()
+        val stream = mockk<Stream>(relaxed = true)
+        every { stream.writeAndFlush(any()) } answers { pendingWrites += firstArg<ByteBuf>() }
+
+        EmbeddedChannel(ProtocolMessageHandlerAdapter(stream, Recording(responder))).writeInbound(msg)
+
+        assertThat(msg.refCnt()).isEqualTo(0)
+        assertThat(msg.inPool).isTrue()
+        val pending = pendingWrites.single()
+        assertThat(pending).isNotSameAs(msg)
+        assertThat(pending.refCnt()).describedAs("reference owned by the pending write").isEqualTo(1)
+        assertThat(exceptions).isEmpty()
+        pending.release() // the write completes
     }
 
     @Test
@@ -128,6 +163,25 @@ class ProtocolMessageHandlerAdapterTest {
     }
 
     @Test
+    fun `balances a handler that retains, writes and releases again, all before returning`() {
+        // Nabu's pattern with a write that completes right away: the encoder and the write listener
+        // both release while the handler runs.
+        val msg = PooledLikeBuffer()
+
+        EmbeddedChannel(
+            adapter<ByteBuf> {
+                val written = it.retain()
+                written.release() // encoder
+                written.release() // write listener
+            }
+        ).writeInbound(msg)
+
+        assertThat(msg.refCnt()).isEqualTo(0)
+        assertThat(msg.inPool).isTrue()
+        assertThat(exceptions).isEmpty()
+    }
+
+    @Test
     fun `reports an exception from the handler and still releases the message it did not touch`() {
         val msg = PooledLikeBuffer()
         val failure = RuntimeException("boom")
@@ -158,36 +212,20 @@ class ProtocolMessageHandlerAdapterTest {
     }
 
     @Test
-    fun `ping responder echoes a copy that a write completing right away releases`() {
-        val msg = PooledLikeBuffer()
-        val written = mutableListOf<ByteBuf>()
-        val stream = mockk<Stream>(relaxed = true)
-        every { stream.writeAndFlush(any()) } answers { written += firstArg<ByteBuf>().also { it.release() } }
-
-        EmbeddedChannel(pingResponder(stream)).writeInbound(msg)
-
-        assertThat(written.single()).isNotSameAs(msg)
-        assertThat(written.single().refCnt()).isEqualTo(0)
-        assertThat(msg.refCnt()).isEqualTo(0)
-        assertThat(msg.inPool).isTrue()
-        assertThat(exceptions).isEmpty()
-    }
+    fun `ping responder echoes a copy that a write completing right away releases`() =
+        assertEchoesCopyWrittenRightAway(pingResponder())
 
     @Test
-    fun `ping responder echoes a copy that a deferred write owns`() {
-        val msg = PooledLikeBuffer()
-        val pendingWrites = mutableListOf<ByteBuf>()
-        val stream = mockk<Stream>(relaxed = true)
-        every { stream.writeAndFlush(any()) } answers { pendingWrites += firstArg<ByteBuf>() }
+    fun `ping responder echoes a copy that a write completing later owns`() =
+        assertEchoesCopyWrittenLater(pingResponder())
 
-        EmbeddedChannel(pingResponder(stream)).writeInbound(msg)
+    @Test
+    fun `echo responder echoes a copy that a write completing right away releases`() =
+        assertEchoesCopyWrittenRightAway(echoResponder())
 
-        assertThat(msg.refCnt()).isEqualTo(0)
-        assertThat(msg.inPool).isTrue()
-        assertThat(pendingWrites.single()).isNotSameAs(msg)
-        assertThat(pendingWrites.single().refCnt()).describedAs("reference owned by the pending write").isEqualTo(1)
-        assertThat(exceptions).isEmpty()
-    }
+    @Test
+    fun `echo responder echoes a copy that a write completing later owns`() =
+        assertEchoesCopyWrittenLater(echoResponder())
 
     @Test
     fun `delivers a message that is not reference counted`() {
