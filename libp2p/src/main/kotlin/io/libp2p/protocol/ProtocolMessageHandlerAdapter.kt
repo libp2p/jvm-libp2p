@@ -8,8 +8,8 @@ import io.netty.util.ReferenceCounted
 
 /**
  * Delivers inbound messages to a [ProtocolMessageHandler]. A [ReferenceCounted] message is released
- * after [ProtocolMessageHandler.onMessage] returns, unless the handler released it: see there for
- * what handlers must do with messages they keep or pass on.
+ * after [ProtocolMessageHandler.onMessage] returns, unless the handler changed its reference count:
+ * see there for what that means for handlers.
  */
 class ProtocolMessageHandlerAdapter<TMessage>(
     private val stream: Stream,
@@ -28,22 +28,25 @@ class ProtocolMessageHandlerAdapter<TMessage>(
             channelRead0(ctx, msg)
             return
         }
-        // The handler may release the message itself, e.g. by writing it. Hold an extra reference
-        // while it runs, so the message can't be freed and its object reused by another buffer
-        // before we compared the reference count: that would make us release someone else's buffer.
-        // A message that was released already (an upstream bug) makes retain() throw, so it goes to
-        // onException instead of reaching the handler as freed memory. (Before, the release after
-        // onMessage threw for it anyway.)
-        val refCnt = msg.retain().refCnt()
-        try {
-            channelRead0(ctx, msg)
-        } finally {
-            val releasedByHandler = msg.refCnt() < refCnt
+        // Hold an extra reference while the handler runs, so the message can't be freed (e.g. by a
+        // write that completes right away) and its object reused by another buffer before we read
+        // the reference count again: we would then release someone else's buffer. A message that was
+        // released already (an upstream bug) makes retain() throw, so it goes to onException instead
+        // of reaching the handler as freed memory.
+        val refCntWhileHandled = msg.retain().refCnt()
+        val failure = runCatching { channelRead0(ctx, msg) }.exceptionOrNull()
+        val cleanupFailure = runCatching {
+            val unchanged = msg.refCnt() == refCntWhileHandled
             msg.release()
-            if (!releasedByHandler) {
+            if (unchanged) {
                 msg.release()
             }
+        }.exceptionOrNull()
+        if (failure != null) {
+            cleanupFailure?.let { failure.addSuppressed(it) }
+            throw failure
         }
+        cleanupFailure?.let { throw it }
     }
 
     override fun channelRead0(ctx: ChannelHandlerContext?, msg: Any) {

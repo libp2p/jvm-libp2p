@@ -53,9 +53,9 @@ open class PingProtocol(var pingSize: Int) : ProtocolHandler<PingController>(Lon
 
     open inner class PingResponder : ProtocolMessageHandler<ByteBuf>, PingController {
         override fun onMessage(stream: Stream, msg: ByteBuf) {
-            // The write may complete later (e.g. once the muxer's send window opens), so it needs its
-            // own reference: the one we got is released once we return.
-            stream.writeAndFlush(msg.retain())
+            // Echo a copy: the write may complete before or after we return (e.g. once the muxer's
+            // send window opens), and the adapter releases msg once we return as we don't touch it.
+            stream.writeAndFlush(msg.copy())
         }
 
         override fun ping(): CompletableFuture<Long> {

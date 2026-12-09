@@ -8,18 +8,11 @@ interface ProtocolMessageHandler<TMessage> {
     /**
      * Called for every inbound message.
      *
-     * If [msg] is [io.netty.util.ReferenceCounted] (e.g. a [io.netty.buffer.ByteBuf]), the reference
-     * passed in is owned by the caller and released once this method returns, unless this method
-     * released it. So:
-     * - to use the message after returning, or to hand it to anything else (a write, a queue,
-     *   another thread), [io.netty.util.ReferenceCounted.retain] it first and hand over that
-     *   reference;
-     * - release a reference only if you consume it, and never release more than you got.
-     *
-     * Whether the message was released is told by its reference count only, so a message that was
-     * retained and handed to a write that completed before returning looks the same as a message
-     * that was not touched. That is why everything handed off must be retained: then it doesn't
-     * matter when the write completes.
+     * If [msg] is [io.netty.util.ReferenceCounted] (e.g. a [io.netty.buffer.ByteBuf]), it is released
+     * after this method returns, unless this method changed its reference count. The change is all
+     * the caller sees: a retain followed by a write that completed before returning looks like no
+     * change, while the same write completing later does not. So to write a message on, write a copy
+     * of it, or retain it and own all its references consistently whenever the write completes.
      */
     fun onMessage(stream: Stream, msg: TMessage) = Unit
 
