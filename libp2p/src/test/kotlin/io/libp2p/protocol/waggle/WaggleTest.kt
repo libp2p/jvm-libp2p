@@ -721,4 +721,34 @@ class WaggleTest {
         waitFor("the others closed at their handshake deadline") { streams.all { it.closeFuture().isDone } }
         release.countDown()
     }
+
+    @Test
+    fun `a frame read on a stream already replaced does not reach the new subscription`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        a.subscribe()
+        waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
+
+        // With a's event thread held, a re-subscribes, then b sends on the old stream: that frame's
+        // delivery task is queued behind the unsubscribe and the new subscribe.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        a.waggle.unsubscribe(topic)
+        val received = CopyOnWriteArrayList<Int>()
+        val resubscribed = a.waggle.subscribe(topic) { _, _, objectId, _, _ -> received += objectId[0].toInt() }
+        b.send(a, 1, null, byteArrayOf(1))
+        Thread.sleep(300)
+        release.countDown()
+        resubscribed.get(5, TimeUnit.SECONDS)
+
+        // Only what comes on the new stream reaches the new handler.
+        waitFor("b sees the new subscription") { b.subscribedPeers.size == 2 }
+        b.send(a, 2, null, byteArrayOf(2))
+        waitFor("the new handler got a frame") { received.isNotEmpty() }
+        Thread.sleep(200)
+        assertThat(received).containsExactly(2)
+        assertThat(a.messages).isEmpty()
+    }
 }
