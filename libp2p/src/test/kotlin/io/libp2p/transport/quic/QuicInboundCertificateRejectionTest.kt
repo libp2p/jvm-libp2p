@@ -1,15 +1,15 @@
 package io.libp2p.transport.quic
 
-import io.libp2p.core.PeerId
+import io.libp2p.core.Connection
 import io.libp2p.core.crypto.PrivKey
 import io.libp2p.crypto.Libp2pCrypto
 import io.libp2p.crypto.keys.generateEd25519KeyPair
 import io.libp2p.security.tls.InvalidTlsCertificateException
-import io.libp2p.security.tls.TlsPeerIdentity
 import io.libp2p.security.tls.certificatePrefix
 import io.libp2p.security.tls.getAsn1EncodedPublicKey
 import io.libp2p.security.tls.getJavaKey
 import io.libp2p.tools.TestLogAppender
+import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.channel.embedded.EmbeddedChannel
@@ -41,10 +41,10 @@ import java.util.Date
  * closed. A certificate that was not yet valid is already rejected at the first check, unless the
  * wall clock steps backwards in between; that case is treated the same way.
  *
- * The handler below mirrors the server's handshake-waiter: [QuicTransport.inboundPeerIdentity] in
- * channelActive and [QuicTransport.onInboundHandshakeException] in exceptionCaught, in front of
- * [QuicConnectionExceptionHandler]. An expired certificate stands in for one that expired just
- * after the handshake, and a not-yet-valid one for the backward clock step.
+ * These tests run the server's own handshake-waiter ([QuicTransport.inboundHandshakeWaiter]) in
+ * front of [QuicConnectionExceptionHandler], as in the server pipeline, with the peer certificates
+ * supplied directly instead of read from a QUIC SSL session. An expired certificate stands in for
+ * one that expired just after the handshake, and a not-yet-valid one for the backward clock step.
  */
 class QuicInboundCertificateRejectionTest {
 
@@ -64,7 +64,7 @@ class QuicInboundCertificateRejectionTest {
             else -> certificate(notBefore = now + Duration.ofMinutes(1), notAfter = now + Duration.ofHours(1))
         }
 
-        val (handshakeWaiter, channel, events) = activate(cert)
+        val (handshake, events) = activate { arrayOf(cert) }
 
         assertThat(events.filter { it.level.isMoreSpecificThan(Level.WARN) })
             .describedAs("WARN or ERROR from a QUIC logger")
@@ -73,56 +73,69 @@ class QuicInboundCertificateRejectionTest {
         assertThat(events.single().level).isEqualTo(Level.DEBUG)
         assertThat(events.single().loggerName).isEqualTo(QuicTransport::class.java.name)
         assertThat(events.single().thrown).isInstanceOf(InvalidTlsCertificateException::class.java)
-        assertThat(handshakeWaiter.identity).isNull()
-        assertThat(handshakeWaiter.activePropagated).isFalse()
-        assertThat(channel.isOpen).isFalse()
-        channel.finishAndReleaseAll()
+        assertThat(handshake.handledConnections).isEmpty()
+        assertThat(handshake.activePropagated).isFalse()
+        assertThat(handshake.channel.isOpen).isFalse()
+        handshake.channel.finishAndReleaseAll()
     }
 
     @Test
-    fun `valid certificate yields the peer identity`() {
-        val now = Instant.now()
-        val cert = certificate(notBefore = now - Duration.ofHours(1), notAfter = now + Duration.ofHours(1))
+    fun `unexpected failure reading the certificate is logged at error and closes the channel`() {
+        val failure = RuntimeException("unexpected")
 
-        val (handshakeWaiter, channel, events) = activate(cert)
+        val (handshake, events) = activate { throw failure }
 
-        assertThat(events).isEmpty()
-        assertThat(handshakeWaiter.identity!!.peerId).isEqualTo(PeerId.fromPubKey(hostKey.publicKey()))
-        assertThat(handshakeWaiter.activePropagated).isTrue()
-        assertThat(channel.isOpen).isTrue()
-        channel.finishAndReleaseAll()
+        assertThat(events).hasSize(1)
+        assertThat(events.single().level).isEqualTo(Level.ERROR)
+        assertThat(events.single().loggerName).isEqualTo(QuicTransport::class.java.name)
+        assertThat(events.single().message.formattedMessage).isEqualTo("An error during handshake")
+        assertThat(events.single().thrown).isSameAs(failure)
+        assertThat(handshake.handledConnections).isEmpty()
+        assertThat(handshake.activePropagated).isFalse()
+        assertThat(handshake.channel.isOpen).isFalse()
+        handshake.channel.finishAndReleaseAll()
     }
 
-    private fun activate(cert: Certificate): Triple<HandshakeWaiter, EmbeddedChannel, List<LogEvent>> {
-        val handshakeWaiter = HandshakeWaiter(arrayOf(cert))
-        lateinit var channel: EmbeddedChannel
+    private class Handshake(val channel: EmbeddedChannel) {
+        val handledConnections = mutableListOf<Connection>()
+        var activePropagated = false
+    }
+
+    /**
+     * Activates a channel whose pipeline is the server's handshake-waiter followed by
+     * [QuicConnectionExceptionHandler], with [peerCertificates] as the certificates the peer
+     * presented. Returns the events logged by the QUIC loggers during activation.
+     */
+    private fun activate(peerCertificates: (ChannelHandlerContext) -> Array<Certificate>?): Pair<Handshake, List<LogEvent>> {
+        // Not registered yet, so the pipeline is complete before channelActive fires.
+        val channel = EmbeddedChannel(false, false)
+        val handshake = Handshake(channel)
+        val connection = ConnectionOverNetty(channel, transport, false)
+        channel.pipeline().addLast(
+            transport.inboundHandshakeWaiter(
+                connection,
+                { handshake.handledConnections += it },
+                null,
+                peerCertificates
+            ),
+            QuicConnectionExceptionHandler(),
+            object : ChannelInboundHandlerAdapter() {
+                override fun channelActive(ctx: ChannelHandlerContext) {
+                    handshake.activePropagated = true
+                }
+            }
+        )
         val events = withLogLevel(QuicTransport::class.java.name, Level.DEBUG) {
             withLogLevel(QuicConnectionExceptionHandler::class.java.name, Level.DEBUG) {
                 TestLogAppender().install().use { logs ->
-                    // EmbeddedChannel registers and activates the channel on construction.
-                    channel = EmbeddedChannel(handshakeWaiter, QuicConnectionExceptionHandler())
+                    // EmbeddedChannel fires channelActive on registration.
+                    channel.register()
                     channel.runPendingTasks()
                     logs.logs.filter { it.loggerName in loggers }
                 }
             }
         }
-        return Triple(handshakeWaiter, channel, events)
-    }
-
-    private inner class HandshakeWaiter(private val peerCerts: Array<Certificate>) : ChannelInboundHandlerAdapter() {
-        var identity: TlsPeerIdentity? = null
-        var activePropagated = false
-
-        override fun channelActive(ctx: ChannelHandlerContext) {
-            identity = transport.inboundPeerIdentity(ctx, peerCerts) ?: return
-            activePropagated = true
-            super.channelActive(ctx)
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-            transport.onInboundHandshakeException(ctx, cause)
-        }
+        return handshake to events
     }
 
     /** A libp2p TLS certificate for [hostKey], as built by buildCert but with the given validity window. */

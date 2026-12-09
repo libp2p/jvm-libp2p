@@ -531,6 +531,92 @@ class QuicTransport(
             .build()
     }
 
+    /**
+     * The handler that waits for an inbound connection's handshake to complete (channelActive),
+     * checks the peer's certificate and routes the connection via [routeInboundHandshake].
+     * [peerCertificates] reads the certificates the peer presented, from the connection's own SSL
+     * session unless a test supplies them.
+     */
+    internal fun inboundHandshakeWaiter(
+        connection: ConnectionOverNetty,
+        connHandler: ConnectionHandler,
+        preHandler: ChannelVisitor<P2PChannel>?,
+        peerCertificates: (ChannelHandlerContext) -> Array<Certificate>? = { ctx ->
+            (ctx.channel() as QuicChannel).sslEngine()?.session?.peerCertificates
+        }
+    ): ChannelInboundHandler = object : ChannelInboundHandlerAdapter() {
+        override fun channelActive(ctx: ChannelHandlerContext) {
+            val self = this
+            // Read peer certificates from this connection's own SSL session
+            // rather than shared TrustManager state, avoiding a race between
+            // concurrent handshakes. Both remoteId and remotePubKey come from
+            // the libp2p host key in the cert extension (verifyAndExtractIdentity),
+            // never the ephemeral cert subject key — preserving the contract
+            // PeerId.fromPubKey(remotePubKey) == remoteId.
+            val peerCerts = peerCertificates(ctx)
+            if (!peerCerts.isNullOrEmpty()) {
+                val remoteIdentity = inboundPeerIdentity(ctx, peerCerts) ?: return
+
+                logger.debug("Handshake completed with remote peer id: {}", remoteIdentity.peerId)
+
+                // Check if this connection is completing a pending hole punch.
+                val remoteAddr = ctx.channel().remoteAddress() as? InetSocketAddress
+                val pending = if (remoteAddr != null) {
+                    pendingHolePunches.remove(remoteAddr)
+                } else {
+                    null
+                }
+
+                // For a hole punch, validate the inbound peer's identity against
+                // the dial target BEFORE exposing the connection. The server
+                // pipeline's InboundStreamHandler would otherwise dispatch streams
+                // to protocol handlers during the window before the dialAsListener
+                // check closes the channel, giving a wrong-identity peer that
+                // reached the expected UDP tuple an unauthenticated-by-target
+                // window into inbound protocols.
+                routeInboundHandshake(
+                    remoteIdentity = remoteIdentity,
+                    pending = pending,
+                    prepareConnection = {
+                        connection.setSecureSession(
+                            SecureChannel.Session(
+                                PeerId.fromPubKey(localKey.publicKey()),
+                                remoteIdentity.peerId,
+                                remoteIdentity.pubKey,
+                                null
+                            )
+                        )
+
+                        // Remove this handler as it's no longer needed
+                        ctx.pipeline().remove(self)
+
+                        // Warm the address cache while the QuicChannel is still
+                        // live; once closed it frees native state and
+                        // remoteSocketAddress() returns null.
+                        connection.cacheAddresses()
+                    },
+                    closeChannel = { ctx.close() },
+                    holePunchChannel = { ctx.channel() as QuicChannel },
+                    exposeConnection = {
+                        preHandler?.also { visitor -> visitor.visit(connection) }
+                        connHandler.handleConnection(connection)
+                    }
+                )
+            } else {
+                // This should not happen if channelActive is called after handshake
+                ctx.close()
+                throw IllegalStateException("Remote certificate still not available after handshake")
+            }
+
+            super.channelActive(ctx)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
+            onInboundHandshakeException(ctx, cause)
+        }
+    }
+
     fun serverTransportBuilder(
         connHandler: ConnectionHandler,
         preHandler: ChannelVisitor<P2PChannel>?
@@ -554,79 +640,7 @@ class QuicTransport(
                     // Add a handler to wait for channel activation (handshake completion)
                     it.channel.pipeline().addFirst(
                         "quic-handshake-waiter",
-                        object : ChannelInboundHandlerAdapter() {
-                            override fun channelActive(ctx: ChannelHandlerContext) {
-                                val self = this
-                                // Read peer certificates from this connection's own SSL session
-                                // rather than shared TrustManager state, avoiding a race between
-                                // concurrent handshakes. Both remoteId and remotePubKey come from
-                                // the libp2p host key in the cert extension (verifyAndExtractIdentity),
-                                // never the ephemeral cert subject key — preserving the contract
-                                // PeerId.fromPubKey(remotePubKey) == remoteId.
-                                val peerCerts = (ctx.channel() as QuicChannel).sslEngine()
-                                    ?.session?.peerCertificates
-                                if (!peerCerts.isNullOrEmpty()) {
-                                    val remoteIdentity = inboundPeerIdentity(ctx, peerCerts) ?: return
-
-                                    logger.debug("Handshake completed with remote peer id: {}", remoteIdentity.peerId)
-
-                                    // Check if this connection is completing a pending hole punch.
-                                    val remoteAddr = ctx.channel().remoteAddress() as? InetSocketAddress
-                                    val pending = if (remoteAddr != null) {
-                                        pendingHolePunches.remove(remoteAddr)
-                                    } else {
-                                        null
-                                    }
-
-                                    // For a hole punch, validate the inbound peer's identity against
-                                    // the dial target BEFORE exposing the connection. The server
-                                    // pipeline's InboundStreamHandler would otherwise dispatch streams
-                                    // to protocol handlers during the window before the dialAsListener
-                                    // check closes the channel, giving a wrong-identity peer that
-                                    // reached the expected UDP tuple an unauthenticated-by-target
-                                    // window into inbound protocols.
-                                    routeInboundHandshake(
-                                        remoteIdentity = remoteIdentity,
-                                        pending = pending,
-                                        prepareConnection = {
-                                            connection.setSecureSession(
-                                                SecureChannel.Session(
-                                                    PeerId.fromPubKey(localKey.publicKey()),
-                                                    remoteIdentity.peerId,
-                                                    remoteIdentity.pubKey,
-                                                    null
-                                                )
-                                            )
-
-                                            // Remove this handler as it's no longer needed
-                                            ctx.pipeline().remove(self)
-
-                                            // Warm the address cache while the QuicChannel is still
-                                            // live; once closed it frees native state and
-                                            // remoteSocketAddress() returns null.
-                                            connection.cacheAddresses()
-                                        },
-                                        closeChannel = { ctx.close() },
-                                        holePunchChannel = { ctx.channel() as QuicChannel },
-                                        exposeConnection = {
-                                            preHandler?.also { visitor -> visitor.visit(connection) }
-                                            connHandler.handleConnection(connection)
-                                        }
-                                    )
-                                } else {
-                                    // This should not happen if channelActive is called after handshake
-                                    ctx.close()
-                                    throw IllegalStateException("Remote certificate still not available after handshake")
-                                }
-
-                                super.channelActive(ctx)
-                            }
-
-                            @Deprecated("Deprecated in Java")
-                            override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-                                onInboundHandshakeException(ctx, cause)
-                            }
-                        }
+                        inboundHandshakeWaiter(connection, connHandler, preHandler)
                     )
                     it.addLastLocal(QuicConnectionExceptionHandler())
                 }
