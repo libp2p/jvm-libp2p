@@ -94,8 +94,9 @@ private const val PIECES_FIELD = 4
  * State lives on a single event thread, and handlers and listeners are called on it, except for
  * what has to be bounded before the event thread sees it. These are atomic or concurrent and also
  * touched from Netty threads or the caller's: the per-connection outbound (queued) and inbound
- * message counters, the open inbound stream counts, the streams awaiting their handshake, the
- * pending-send counters, and the futures of calls still waiting for the event thread.
+ * message counters, the open inbound stream counts, the pending handshake count, the streams
+ * awaiting their handshake, the pending-send counters, and the futures of calls still waiting for
+ * the event thread.
  */
 @ExperimentalWaggleApi
 class Waggle private constructor(
@@ -211,6 +212,9 @@ class Waggle private constructor(
     /** Messages, and their bytes, passed to [send] that the event thread has not taken up yet. */
     private val pendingSends = AtomicInteger()
     private val pendingSendBytes = AtomicLong()
+
+    /** Handshakes read and waiting for the event thread, across all connections. */
+    private val pendingHandshakes = AtomicInteger()
 
     /** Inbound streams that have not sent their TopicSubscription yet. Touched from Netty threads. */
     private val handshaking: MutableSet<Stream> = ConcurrentHashMap.newKeySet()
@@ -623,12 +627,25 @@ class Waggle private constructor(
                 stream.close()
                 return
             }
+            // Across all connections: a remote reconnecting gets a fresh stream cap per connection,
+            // but not more room here.
+            if (pendingHandshakes.incrementAndGet() > config.maxPendingHandshakes) {
+                pendingHandshakes.decrementAndGet()
+                logger.debug("Too many Waggle handshakes waiting, closing the stream from {}", stream.remotePeerId())
+                stream.close()
+                return
+            }
             val topic = WBytes(msg.topicID.toByteArray())
-            // The task holds the stream's slot until it has run, or been dropped.
+            // The task holds the stream's slot, and its place among the pending handshakes, until it
+            // has run, or been dropped.
             slot.retain()
+            val release = {
+                pendingHandshakes.decrementAndGet()
+                slot.release()
+            }
             onEventThread(
                 ifClosed = {
-                    slot.release()
+                    release()
                     stream.close()
                 }
             ) {
@@ -636,7 +653,7 @@ class Waggle private constructor(
                     remoteSubscribed(this, topic)
                 } finally {
                     handshaking -= stream
-                    slot.release()
+                    release()
                 }
             }
         }

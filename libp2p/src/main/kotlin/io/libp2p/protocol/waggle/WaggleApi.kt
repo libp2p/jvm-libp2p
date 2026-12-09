@@ -70,6 +70,12 @@ data class WaggleConfig(
     val maxInboundMessagesPerConnection: Int = 5000,
     /** Bytes of the messages counted by [maxInboundMessagesPerConnection]. */
     val maxInboundBytesPerConnection: Long = 16L * 1024 * 1024,
+    /**
+     * Handshakes read and waiting for the event thread to admit them, across all connections. One
+     * more and its stream is closed at once. Bounds what a remote can queue behind a slow topic
+     * handler by reconnecting, which the per-connection stream cap does not.
+     */
+    val maxPendingHandshakes: Int = 1000,
     /** Inbound subscription streams per connection, counted from stream open. */
     val maxInboundStreamsPerConnection: Int = 50,
     val maxTopicIdSize: Int = 1024,
@@ -95,6 +101,7 @@ data class WaggleConfig(
         // A smaller budget would overflow on every frame between the two sizes, and the stream would
         // be given up on after maxReopenAttempts.
         require(maxInboundBytesPerConnection >= maxFrameSize) { "maxInboundBytesPerConnection must be at least maxFrameSize" }
+        require(maxPendingHandshakes > 0) { "maxPendingHandshakes must be positive" }
         require(maxInboundStreamsPerConnection > 0) { "maxInboundStreamsPerConnection must be positive" }
         require(maxTopicIdSize > 0) { "maxTopicIdSize must be positive" }
         // Whole milliseconds: both are used as such, and less than one would round to no delay at all.

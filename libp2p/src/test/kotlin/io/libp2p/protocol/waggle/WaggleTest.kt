@@ -61,6 +61,8 @@ class WaggleTest {
         private val nextPort = AtomicInteger(20_000 + Random().nextInt(10_000))
     }
 
+    private data class StreamFailure(val cause: Throwable?, val willRetry: Boolean)
+
     private class Message(val peer: PeerId, val objectId: ByteArray, val metadata: ByteArray?, val pieces: ByteArray?)
 
     private val waggles = CopyOnWriteArrayList<Waggle>()
@@ -77,11 +79,14 @@ class WaggleTest {
         val subscribedPeers = CopyOnWriteArrayList<PeerId>()
         val unsubscribedPeers = CopyOnWriteArrayList<PeerId>()
 
+        /** Every onStreamFailed, in order, recorded as one event per callback. */
+        val failureEvents = CopyOnWriteArrayList<StreamFailure>()
+
         /** willRetry of every onStreamFailed, in order. */
-        val streamFailures = CopyOnWriteArrayList<Boolean>()
+        val streamFailures: List<Boolean> get() = failureEvents.map { it.willRetry }
 
         /** cause of every onStreamFailed, in order. */
-        val streamFailureCauses = CopyOnWriteArrayList<Throwable?>()
+        val streamFailureCauses: List<Throwable?> get() = failureEvents.map { it.cause }
         val host: TestHost
 
         init {
@@ -96,8 +101,7 @@ class WaggleTest {
                 }
 
                 override fun onStreamFailed(peer: PeerId, connection: Connection, topic: ByteArray, cause: Throwable?, willRetry: Boolean) {
-                    streamFailureCauses += cause
-                    streamFailures += willRetry
+                    failureEvents += StreamFailure(cause, willRetry)
                 }
             })
             hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), waggle)
@@ -668,9 +672,10 @@ class WaggleTest {
         } finally {
             release.countDown()
         }
-        waitFor("b reports the overflow") { b.streamFailureCauses.isNotEmpty() }
-        assertThat(b.streamFailureCauses.first()).isInstanceOf(InboundQueueFullException::class.java)
-        assertThat(b.streamFailures.first()).isTrue()
+        waitFor("b reports the overflow") { b.failureEvents.isNotEmpty() }
+        val failure = b.failureEvents.first()
+        assertThat(failure.cause).isInstanceOf(InboundQueueFullException::class.java)
+        assertThat(failure.willRetry).isTrue()
         // Only what fit reached the handler.
         assertThat(b.messages.map { it.objectId[0] }).containsExactly(0, 1)
 
@@ -762,6 +767,7 @@ class WaggleTest {
             { WaggleConfig(reopenInitialBackoff = Duration.ofSeconds(2), reopenMaxBackoff = Duration.ofSeconds(1)) },
             { WaggleConfig(maxReopenAttempts = -1) },
             { WaggleConfig(maxPendingSends = 0) },
+            { WaggleConfig(maxPendingHandshakes = 0) },
             { WaggleConfig(maxFrameSize = 2000, maxPendingSendBytes = 1999) },
             // Durations long enough to overflow the backoff maths or Duration.toMillis.
             { WaggleConfig(handshakeTimeout = Duration.ofDays(2)) },
@@ -1309,5 +1315,34 @@ class WaggleTest {
         }
 
         assertThat(runCatching { written.get(5, TimeUnit.SECONDS) }.exceptionOrNull()).isInstanceOf(ExecutionException::class.java)
+    }
+
+    @Test
+    fun `handshakes waiting for the event thread are bounded across connections`() {
+        val eventThread = eventThread()
+        val a = Node()
+        val b = Node(WaggleConfig(maxPendingHandshakes = 2), eventThread)
+        val timers = CopyOnWriteArrayList<java.util.concurrent.Future<*>>()
+        b.waggle.testHooks.handshakeTimeoutScheduled = { timers += it }
+        a.connect(b)
+
+        // b's event thread is held, as by a slow topic handler: each handshake read waits for it.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        try {
+            val waiting = (1..2).map { i ->
+                a.openSilentStream(b).also { stream ->
+                    a.writeRawHandshake(stream, "topic-$i".toByteArray())
+                    waitFor("b read handshake $i") { timers.size == i && timers[i - 1].isCancelled }
+                }
+            }
+            // One more is one too many: b closes it at once, while still held.
+            val third = a.openSilentStream(b)
+            a.writeRawHandshake(third, "topic-3".toByteArray())
+            waitFor("the third stream closed") { third.closeFuture().isDone }
+            assertThat(waiting.none { it.closeFuture().isDone }).isTrue()
+        } finally {
+            release.countDown()
+        }
     }
 }
