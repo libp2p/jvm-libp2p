@@ -1,6 +1,7 @@
 package io.libp2p.etc.types
 
-import com.google.common.base.Throwables
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.reflect.KClass
 
 fun Boolean.whenTrue(run: () -> Unit): Boolean {
@@ -40,13 +41,20 @@ fun <T> defer(f: (Deferrable) -> T): T {
     }
 }
 
+/**
+ * This throwable followed by its causes. Unlike Guava's Throwables.getCausalChain, a cause loop
+ * (possible through initCause) does not throw: the chain stops before the first repeated throwable.
+ */
+private fun Throwable.causalChain(): Sequence<Throwable> {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    return generateSequence(this) { it.cause }.takeWhile { seen.add(it) }
+}
+
 fun <T : Throwable> Throwable.hasCauseOfType(clazz: KClass<T>) =
-    Throwables.getCausalChain(this)
-        .filter(clazz::isInstance)
-        .any()
+    causalChain().any(clazz::isInstance)
 
 fun <T : Throwable> Throwable.findCauseOfType(clazz: KClass<T>): T? =
-    Throwables.getCausalChain(this)
+    causalChain()
         .filter(clazz::isInstance)
         .map { clazz.java.cast(it) }
         .firstOrNull()

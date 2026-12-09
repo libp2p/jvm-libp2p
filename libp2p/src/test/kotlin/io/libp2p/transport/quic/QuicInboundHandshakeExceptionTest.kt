@@ -100,7 +100,22 @@ class QuicInboundHandshakeExceptionTest {
                 Level.DEBUG
             ),
             Arguments.of("non-QUIC SSL failure", SSLException("not from quiche"), Level.ERROR),
-            Arguments.of("non-QUIC failure", RuntimeException("boom"), Level.ERROR)
+            Arguments.of("non-QUIC failure", RuntimeException("boom"), Level.ERROR),
+            Arguments.of(
+                "cause loop with a transport error",
+                causeLoop(QuicException("QUICHE_ERR_INVALID_PACKET", QuicTransportError.PROTOCOL_VIOLATION)),
+                Level.DEBUG
+            ),
+            Arguments.of("cause loop without QUIC", causeLoop(RuntimeException("boom")), Level.ERROR)
         )
+
+        /** An SSLException whose causes loop back to it (through initCause) after [inner]. */
+        private fun causeLoop(inner: Throwable): Throwable {
+            val outer = SSLException("looping")
+            val middle = RuntimeException("middle", outer)
+            outer.initCause(inner)
+            inner.initCause(middle)
+            return outer
+        }
     }
 }
