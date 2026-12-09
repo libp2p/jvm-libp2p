@@ -310,13 +310,14 @@ class DefaultGossipScore(
         val ipAddress = PeerIP.fromMultiaddr(peerAddress)
         ipAddress?.also { peerIp ->
             val maybePeerIP = peerIdToIP[peerId]
-            maybePeerIP?.also {
-                peerIPToId.remove(peerId, peerIp)
+            maybePeerIP?.also { previousPeerIp ->
+                peerIPToId.remove(peerId, previousPeerIp)
             }
             peerIdToIP[peerId] = peerIp
         }
         getPeerScores(peerId).apply {
             connectedTimeMillis = curTimeMillis()
+            disconnectedTimeMillis = 0
             getPeerIp(peerId)?.also { peerIPToId.add(peerId, it) }
         }
     }
