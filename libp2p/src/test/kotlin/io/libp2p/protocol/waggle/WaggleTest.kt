@@ -543,34 +543,30 @@ class WaggleTest {
     }
 
     @Test
-    fun `a send to a stream that closed before its cleanup ran fails and frees the budget`() {
-        val eventThread = eventThread()
-        // Room for one message only: a leaked slot would refuse every later send.
-        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
+    fun `a write that fails frees its slot in the connection budget`() {
+        // Room for one message only: a leaked slot would refuse every later send on the connection.
+        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1, reopenInitialBackoff = Duration.ofMillis(50)))
         val b = Node()
-        a.connect(b)
+        val connection = a.connect(b)
         subscribeBoth(a, b)
+        val sendStream = a.host.host.streams.single { !it.isInitiator && it.getProtocol().getNow(null) == WAGGLE_PROTOCOL_ID }
 
-        // Hold a's event thread, queue a send, and close b's subscription underneath it, so the
-        // send runs on a stream that is closed but not yet removed from a's state.
-        val release = CountDownLatch(1)
-        eventThread.execute { release.await() }
-        val send = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
-        b.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
-        waitFor("a's send stream closed") {
-            a.host.host.streams.none { !it.isInitiator && it.getProtocol().getNow(null) == WAGGLE_PROTOCOL_ID }
+        // With the connection's Netty thread held, the stream's close is queued there first and
+        // the send's write behind it: the write is issued, holds the one slot, and then fails.
+        val failed = withNettyLoopHeld(connection) {
+            sendStream.close()
+            val failed = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+            val refused = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, byteArrayOf(2))
+            assertThat(runCatching { refused.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+                .isInstanceOf(QueueFullException::class.java)
+            failed
         }
-        release.countDown()
+        assertThat(runCatching { failed.get(5, TimeUnit.SECONDS) }.exceptionOrNull()).isInstanceOf(ExecutionException::class.java)
 
-        // It fails rather than hanging: the write's future reports the closed stream.
-        assertThat(runCatching { send.get(5, TimeUnit.SECONDS) }.exceptionOrNull()).isInstanceOf(ExecutionException::class.java)
-        waitFor("a sees b unsubscribe") { a.unsubscribedPeers.size == 1 }
-
-        // The slot came back: b subscribes again and the next send goes through.
-        b.subscribe()
+        // b reopens its subscription on the same connection, and the next send gets the slot.
         waitFor("b subscribed again") { a.subscribedPeers.size == 2 }
-        a.send(b, 2, null, byteArrayOf(2))
-        waitFor("b got the frame") { b.messages.size == 1 }
+        a.send(b, 3, null, byteArrayOf(3))
+        waitFor("b got the frame") { b.messages.map { it.objectId[0].toInt() } == listOf(3) }
     }
 
     @Test
@@ -1543,8 +1539,10 @@ class WaggleTest {
         val onFirst = subscribeOn(first)
         subscribeOn(second)
         waitFor("a sees both subscriptions") { a.subscribedPeers.size == 2 }
-        // Chooses the stream on a's primary connection, the first.
+        // Chooses the stream on a's primary connection, the first. Written is not received: wait
+        // until c has it, so that closing that stream below cannot lose it.
         a.waggle.send(topic, c.peerId, byteArrayOf(0), null, byteArrayOf(0)).get(5, TimeUnit.SECONDS)
+        waitFor("c got frame 0") { arrived.contains(0) }
 
         // That stream closes for good while a send waits for a's event thread, which only learns
         // of the close after running the send.
