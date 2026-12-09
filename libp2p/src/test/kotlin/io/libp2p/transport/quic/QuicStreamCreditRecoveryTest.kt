@@ -3,18 +3,19 @@ package io.libp2p.transport.quic
 import io.libp2p.core.Host
 import io.libp2p.core.Stream
 import io.libp2p.core.dsl.host
-import io.libp2p.core.multiformats.Multiaddr
 import io.libp2p.protocol.Ping
 import io.libp2p.protocol.PingBinding
 import io.libp2p.protocol.PingController
 import io.libp2p.protocol.PingProtocol
 import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.netty.handler.codec.quic.QuicChannel
+import io.netty.handler.codec.quic.QuicException
 import io.netty.handler.codec.quic.QuicStreamType
+import io.netty.handler.codec.quic.QuicTransportError
 import org.assertj.core.api.Assertions.assertThat
-import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -28,19 +29,18 @@ import java.util.concurrent.TimeUnit
 class QuicStreamCreditRecoveryTest {
 
     private val streamLimit = 2L
-    private val listenAddress = "/ip4/127.0.0.1/udp/${QuicServerTestJava.getPort()}/quic-v1"
     private val hosts = mutableListOf<Host>()
 
     @AfterEach
     fun stopHosts() {
-        hosts.forEach { it.stop().get(5, TimeUnit.SECONDS) }
+        stopAll(hosts)
     }
 
     @Test
     fun `stream opens recover after the peer's stream credit was exhausted`() {
         val server = startHost(listen = true)
         val client = startHost(listen = false)
-        val connection = client.network.connect(server.peerId, Multiaddr(listenAddress))
+        val connection = client.network.connect(server.peerId, server.listenAddresses().single())
             .get(10, TimeUnit.SECONDS) as ConnectionOverNetty
         val quicChannel = connection.nettyChannel as QuicChannel
 
@@ -53,14 +53,18 @@ class QuicStreamCreditRecoveryTest {
 
         // Opening more streams fails while out of credit
         repeat(5) {
-            assertThatThrownBy {
+            val error = assertThrows<ExecutionException> {
                 connection.muxerSession().createStream(Ping()).stream.get(5, TimeUnit.SECONDS)
-            }.isInstanceOf(ExecutionException::class.java)
+            }
+            assertThat(error.cause).isInstanceOfSatisfying(QuicException::class.java) {
+                assertThat(it.error()).isEqualTo(QuicTransportError.STREAM_LIMIT_ERROR)
+            }
         }
 
         // Free the streams and wait for the server to return the credit (MAX_STREAMS)
         streams.forEach { it.close().get(5, TimeUnit.SECONDS) }
         waitUntil { quicChannel.peerAllowedStreams(QuicStreamType.BIDIRECTIONAL) >= streamLimit }
+        assertThat(quicChannel.isActive).describedAs("connection still active").isTrue()
 
         // Stream opens work again
         repeat(streamLimit.toInt()) {
@@ -78,7 +82,7 @@ class QuicStreamCreditRecoveryTest {
                 }
             }
             protocols { +ClosingPing() }
-            if (listen) network { listen(listenAddress) }
+            if (listen) network { listen("/ip4/127.0.0.1/udp/0/quic-v1") }
         }
         hosts += host
         host.start().get(5, TimeUnit.SECONDS)
@@ -97,14 +101,6 @@ class QuicStreamCreditRecoveryTest {
             }
             stream.pushHandler(handler)
             return CompletableFuture.completedFuture(handler)
-        }
-    }
-
-    private fun waitUntil(condition: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (!condition()) {
-            assertThat(System.nanoTime()).describedAs("timed out waiting for condition").isLessThan(deadline)
-            Thread.sleep(50)
         }
     }
 }

@@ -6,6 +6,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.channel.socket.ChannelInputShutdownReadComplete
 import io.netty.channel.socket.ChannelOutputShutdownException
 import io.netty.handler.codec.quic.QuicStreamResetException
+import org.slf4j.LoggerFactory
 
 /**
  * Convert QUIC library specific events on remote stream close to Libp2p specific behavior
@@ -17,6 +18,8 @@ class QuicStreamReadCloseEventConverter : ChannelInboundHandlerAdapter() {
         // exactly this message when the remote sent STOP_SENDING. The only other message it uses is
         // "Fin was sent already" for a local write-after-FIN, which must NOT be swallowed.
         private const val STOP_SENDING_MESSAGE = "STOP_SENDING frame received"
+
+        private val logger = LoggerFactory.getLogger(QuicStreamReadCloseEventConverter::class.java)
     }
 
     override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -31,9 +34,10 @@ class QuicStreamReadCloseEventConverter : ChannelInboundHandlerAdapter() {
         when {
             cause is QuicStreamResetException -> {
                 // The remote peer reset the stream. The muxer-based transports close the
-                // stream quietly in this case (see AbstractMuxHandler.onRemoteClose) — match
-                // that instead of surfacing the exception. Netty also leaves the stream
-                // channel open after a reset, so close it here to not leak it.
+                // stream quietly in this case (see AbstractMuxHandler.onRemoteClose), so match
+                // that instead of surfacing the exception. Netty closes the stream channel
+                // itself after a reset only if our FIN was already sent, otherwise it stays
+                // open, so close it here to not leak it.
                 ctx.close()
             }
             cause is ChannelOutputShutdownException && cause.message == STOP_SENDING_MESSAGE -> {
@@ -48,6 +52,24 @@ class QuicStreamReadCloseEventConverter : ChannelInboundHandlerAdapter() {
                 // bytes were not accepted, so swallowing it would silently drop data.
             }
             else -> ctx.fireExceptionCaught(cause)
+        }
+    }
+
+    override fun handlerRemoved(ctx: ChannelHandlerContext) {
+        // Netty removes every handler once a closed stream is deregistered, but a closed stream
+        // keeps reading its input until it ends (since Netty 4.2.20), and a reset found while doing
+        // so is fired into the empty pipeline, where Netty logs it as an unhandled exception. Leave
+        // a handler behind to drop it. It is added behind the handlers Netty still has to remove,
+        // so it stays in the pipeline.
+        if (!ctx.channel().isOpen) {
+            ctx.pipeline().addLast(ClosedStreamExceptionHandler())
+        }
+    }
+
+    /** Drops exceptions fired on a stream after it was closed: whatever was left to read is discarded anyway. */
+    private class ClosedStreamExceptionHandler : ChannelInboundHandlerAdapter() {
+        override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
+            logger.debug("Exception on closed QUIC stream {}", ctx.channel(), cause)
         }
     }
 }
