@@ -141,11 +141,23 @@ class Waggle private constructor(
         /** The connection our own subscription streams are on. */
         var primary: ConnState? = null
 
-        /** The stream to write [topic]'s messages to: on the primary connection if the remote subscribed there. */
+        /** The stream each topic's messages last went to, by topic. */
+        private val chosen = HashMap<WBytes, Pair<ConnState, SendStreamHandler>>()
+
+        /**
+         * The stream to write [topic]'s messages to. Sticky: the one chosen before, for as long as
+         * the remote stays subscribed on it, since a stream on another connection could overtake
+         * writes still outstanding on it. Once it is gone, the primary connection's if the remote
+         * subscribed there, or else any.
+         */
         fun sendStream(topic: WBytes): Pair<ConnState, SendStreamHandler>? {
-            primary?.also { p -> p.sendStreams[topic]?.also { return p to it } }
-            for (cs in connections) cs.sendStreams[topic]?.also { return cs to it }
-            return null
+            chosen[topic]?.also { (cs, handler) -> if (cs.sendStreams[topic] === handler) return cs to handler }
+            val cs = primary?.takeIf { topic in it.sendStreams } ?: connections.firstOrNull { topic in it.sendStreams }
+            if (cs == null) {
+                chosen.remove(topic)
+                return null
+            }
+            return (cs to cs.sendStreams.getValue(topic)).also { chosen[topic] = it }
         }
     }
 
@@ -228,8 +240,15 @@ class Waggle private constructor(
     private val connections = HashMap<Connection, ConnState>()
     private val peers = HashMap<PeerId, PeerState>()
 
+    /** Fails with [IllegalStateException] once this instance is closed. */
     fun addListener(listener: WaggleEventListener) {
+        check(!closed.get()) { "Waggle is closed" }
         listeners += listener
+        // A close racing with this may have cleared the list already: take it out again.
+        if (closed.get()) {
+            listeners -= listener
+            throw IllegalStateException("Waggle is closed")
+        }
     }
 
     fun removeListener(listener: WaggleEventListener) {
@@ -450,6 +469,8 @@ class Waggle private constructor(
      */
     fun closeAsync(): CompletableFuture<Unit> {
         if (!closed.compareAndSet(false, true)) return cleanupDone.dependentCopy()
+        // From here no listener is called or kept; the cleanup clears the list again.
+        listeners.clear()
         try {
             executor.execute { releaseAll() }
         } catch (e: RejectedExecutionException) {
@@ -458,7 +479,6 @@ class Waggle private constructor(
             logger.debug("Waggle event thread refused the cleanup, running it here", e)
             releaseAll()
         }
-        if (ownsExecutor) executor.shutdown()
         return cleanupDone.dependentCopy()
     }
 
@@ -468,6 +488,17 @@ class Waggle private constructor(
     }
 
     private fun releaseAll() {
+        try {
+            releaseState()
+        } finally {
+            // Here, as the cleanup's last step, not in closeAsync once the cleanup is queued: on
+            // Android, shutdown with our policies cancels queued tasks even when due, and so would
+            // cancel the cleanup itself when close is called from the event thread.
+            if (ownsExecutor) executor.shutdown()
+        }
+    }
+
+    private fun releaseState() {
         guarded {
             connections.values.forEach { cs ->
                 cs.cancelTimers()

@@ -14,6 +14,7 @@ import io.libp2p.core.dsl.Builder
 import io.libp2p.core.multistream.ProtocolBinding
 import io.libp2p.core.mux.StreamMuxer
 import io.libp2p.core.security.SecureChannel
+import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
 import io.libp2p.protocol.Identify
 import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
 import io.libp2p.protocol.waggle.pb.WaggleRpc.TopicSubscription
@@ -26,6 +27,7 @@ import io.netty.buffer.ByteBufOutputStream
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
+import io.netty.handler.codec.protobuf.ProtobufDecoder
 import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
@@ -1424,5 +1426,75 @@ class WaggleTest {
 
         a.send(b, 1, null, byteArrayOf(1))
         waitFor("b got the frame") { b.messages.size == 1 }
+    }
+
+    @Test
+    fun `closing from a topic handler completes`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        val closed = CompletableFuture<CompletableFuture<Unit>>()
+        // close() from the event thread itself, as a topic handler would.
+        a.waggle.subscribe(topic) { _, _, _, _, _ -> closed.complete(a.waggle.closeAsync()) }.get(5, TimeUnit.SECONDS)
+        waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
+
+        b.send(a, 1, null, byteArrayOf(1))
+
+        closed.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS)
+        waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
+    }
+
+    @Test
+    fun `adding a listener once closed fails`() {
+        val a = Node()
+        a.waggle.closeAsync().get(5, TimeUnit.SECONDS)
+
+        assertThat(runCatching { a.waggle.addListener(object : WaggleEventListener {}) }.exceptionOrNull())
+            .isInstanceOf(IllegalStateException::class.java)
+    }
+
+    @Test
+    fun `messages to a peer subscribed on two connections keep their order`() {
+        val a = Node()
+        val c = Node()
+        // c's two connections to a, and a's side of each: the first is a's primary for c.
+        val first = c.connect(a)
+        waitFor("a sees the first connection") { a.host.host.network.connections.size == 1 }
+        val firstOnA = a.host.host.network.connections.single()
+        val second = c.dialAdditionalConnection(a)
+        val secondOnA = a.host.host.network.connections.single { it !== firstOnA }
+        check((secondOnA as P2PChannelOverNetty).nettyChannel.eventLoop() !== (firstOnA as P2PChannelOverNetty).nettyChannel.eventLoop()) {
+            "both connections on one Netty event loop"
+        }
+
+        // c subscribes to a on both connections, as the Rust implementation does, and records what
+        // arrives on either, in arrival order.
+        val arrived = CopyOnWriteArrayList<Int>()
+        fun subscribeOn(connection: Connection) {
+            val stream = c.openSilentStream(a, connection)
+            stream.pushHandler(LimitedProtobufVarint32FrameDecoder(65536))
+            stream.pushHandler(ProtobufDecoder(ObjectPieces.getDefaultInstance()))
+            stream.pushHandler(object : ChannelInboundHandlerAdapter() {
+                override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
+                    arrived += (msg as ObjectPieces).objectID.byteAt(0).toInt()
+                }
+            })
+            c.writeRawHandshake(stream, topic)
+        }
+
+        // First on the second connection only. The first message's write waits there, behind its
+        // Netty thread, while c subscribes on a's primary connection too and a sends the second.
+        subscribeOn(second)
+        waitFor("a sees the first subscription") { a.subscribedPeers.size == 1 }
+        withNettyLoopHeld(secondOnA) {
+            a.waggle.send(topic, c.peerId, byteArrayOf(1), null, byteArrayOf(1))
+            subscribeOn(first)
+            waitFor("a sees the second subscription") { a.subscribedPeers.size == 2 }
+            a.waggle.send(topic, c.peerId, byteArrayOf(2), null, byteArrayOf(2))
+            Thread.sleep(300)
+        }
+
+        waitFor("both arrived") { arrived.size == 2 }
+        assertThat(arrived).containsExactly(1, 2)
     }
 }
