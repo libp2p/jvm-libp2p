@@ -16,19 +16,21 @@ enum class YamuxFlag(val intFlag: Int) {
     companion object {
         val NONE = emptySet<YamuxFlag>()
 
-        private val validFlagCombinations = mapOf(
-            0 to NONE,
-            SYN.intFlag to SYN.asSet,
-            ACK.intFlag to ACK.asSet,
-            FIN.intFlag to FIN.asSet,
-            RST.intFlag to RST.asSet,
-        )
+        private val ALL_FLAGS_MASK = values().fold(0) { acc, flag -> acc or flag.intFlag }
 
-        fun fromInt(flags: Int) =
-            validFlagCombinations[flags] ?: throw InvalidFrameMuxerException("Invalid Yamux flags value: $flags")
+        // The flags field is a bit mask: a frame may carry several flags at once (e.g. ACK and FIN)
+        private val flagSets: List<Set<YamuxFlag>> = (0..ALL_FLAGS_MASK).map { mask ->
+            values().filter { mask and it.intFlag != 0 }.toSet()
+        }
+
+        fun fromInt(flags: Int): Set<YamuxFlag> {
+            if (flags and ALL_FLAGS_MASK.inv() != 0) {
+                throw InvalidFrameMuxerException("Invalid Yamux flags value: $flags")
+            }
+            return flagSets[flags]
+        }
 
         fun Set<YamuxFlag>.toInt() = this
             .fold(0) { acc, flag -> acc or flag.intFlag }
-            .also { require(it in validFlagCombinations) { "Invalid Yamux flags combination: $this" } }
     }
 }
