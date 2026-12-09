@@ -10,7 +10,6 @@ import io.libp2p.protocol.PingProtocol
 import io.libp2p.tools.TestLogAppender
 import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.netty.handler.codec.quic.QuicChannel
-import io.netty.handler.codec.quic.QuicStreamType
 import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
@@ -47,7 +46,7 @@ class QuicStreamResetAfterLocalCloseTest {
             val ping = connection.muxerSession().createStream(Ping())
             ping.controller.get(5, TimeUnit.SECONDS).ping().get(5, TimeUnit.SECONDS)
             val clientStream = ping.stream.get(5, TimeUnit.SECONDS)
-            assertThat(quicChannel.peerAllowedStreams(QuicStreamType.BIDIRECTIONAL)).isEqualTo(0)
+            assertThat(quicChannel.peerAllowedBidiStreams()).isEqualTo(0)
 
             // Close the stream locally (FIN only), then the server resets its side of it
             clientStream.close().get(5, TimeUnit.SECONDS)
@@ -55,9 +54,11 @@ class QuicStreamResetAfterLocalCloseTest {
             serverChannel.shutdownOutput(RESET_ERROR_CODE).get(5, TimeUnit.SECONDS)
 
             // The server returns the stream credit once the stream is done on both sides, which
-            // means the client processed the reset. Then let the client event loop finish its task.
-            waitUntil { quicChannel.peerAllowedStreams(QuicStreamType.BIDIRECTIONAL) >= streamLimit }
+            // means the client processed the reset. Then let both event loops finish their tasks,
+            // so nothing logs while the logs are read.
+            waitUntil { quicChannel.peerAllowedBidiStreams() >= streamLimit }
             quicChannel.eventLoop().submit {}.get(5, TimeUnit.SECONDS)
+            serverChannel.eventLoop().submit {}.get(5, TimeUnit.SECONDS)
 
             assertThat(logs.logs.filter { it.level.isMoreSpecificThan(Level.WARN) })
                 .describedAs("warnings and errors logged")

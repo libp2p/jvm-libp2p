@@ -10,7 +10,6 @@ import io.libp2p.protocol.PingProtocol
 import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.netty.handler.codec.quic.QuicChannel
 import io.netty.handler.codec.quic.QuicException
-import io.netty.handler.codec.quic.QuicStreamType
 import io.netty.handler.codec.quic.QuicTransportError
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
@@ -63,7 +62,7 @@ class QuicStreamCreditRecoveryTest {
 
         // Free the streams and wait for the server to return the credit (MAX_STREAMS)
         streams.forEach { it.close().get(5, TimeUnit.SECONDS) }
-        waitUntil { quicChannel.peerAllowedStreams(QuicStreamType.BIDIRECTIONAL) >= streamLimit }
+        waitUntil { quicChannel.peerAllowedBidiStreams() >= streamLimit }
         assertThat(quicChannel.isActive).describedAs("connection still active").isTrue()
 
         // Stream opens work again

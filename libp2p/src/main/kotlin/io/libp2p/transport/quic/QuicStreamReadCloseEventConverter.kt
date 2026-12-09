@@ -1,6 +1,7 @@
 package io.libp2p.transport.quic
 
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
+import io.netty.channel.ChannelHandler
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.channel.socket.ChannelInputShutdownReadComplete
@@ -56,20 +57,34 @@ class QuicStreamReadCloseEventConverter : ChannelInboundHandlerAdapter() {
     }
 
     override fun handlerRemoved(ctx: ChannelHandlerContext) {
-        // Netty removes every handler once a closed stream is deregistered, but a closed stream
+        // Netty removes every handler when a closed stream is deregistered, but a closed stream
         // keeps reading its input until it ends (since Netty 4.2.20), and a reset found while doing
-        // so is fired into the empty pipeline, where Netty logs it as an unhandled exception. Leave
-        // a handler behind to drop it. It is added behind the handlers Netty still has to remove,
-        // so it stays in the pipeline.
-        if (!ctx.channel().isOpen) {
-            ctx.pipeline().addLast(ClosedStreamExceptionHandler())
+        // so is fired into the empty pipeline, where Netty logs it as an unhandled exception. So
+        // during that teardown leave a handler behind to drop it.
+        //
+        // This relies on a Netty internal: DefaultChannelPipeline.destroyDown() removes handlers
+        // walking from the tail towards the head and doesn't re-read tail.prev, so a handler added
+        // at the end during the walk is never visited and stays. QuicStreamResetAfterLocalCloseTest
+        // fails if that changes.
+        val channel = ctx.channel()
+        if (!channel.isOpen && !channel.isRegistered) {
+            ctx.pipeline().addLast(ClosedStreamExceptionHandler)
         }
     }
 
-    /** Drops exceptions fired on a stream after it was closed: whatever was left to read is discarded anyway. */
-    private class ClosedStreamExceptionHandler : ChannelInboundHandlerAdapter() {
+    /**
+     * Handles exceptions fired on a stream after it was closed and its handlers were removed. A
+     * reset is expected there, as whatever was left to read is discarded anyway. Anything else
+     * (e.g. a flow control violation found while draining the input) is still worth a warning.
+     */
+    @ChannelHandler.Sharable
+    private object ClosedStreamExceptionHandler : ChannelInboundHandlerAdapter() {
         override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
-            logger.debug("Exception on closed QUIC stream {}", ctx.channel(), cause)
+            if (cause is QuicStreamResetException) {
+                logger.debug("Closed QUIC stream {} was reset by the remote peer", ctx.channel(), cause)
+            } else {
+                logger.warn("Exception on closed QUIC stream {}", ctx.channel(), cause)
+            }
         }
     }
 }

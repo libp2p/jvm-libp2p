@@ -1,6 +1,8 @@
 package io.libp2p.transport.quic
 
 import io.libp2p.core.Host
+import io.netty.handler.codec.quic.QuicChannel
+import io.netty.handler.codec.quic.QuicStreamType
 import org.assertj.core.api.Assertions.assertThat
 import java.util.concurrent.TimeUnit
 
@@ -24,3 +26,7 @@ internal fun waitUntil(condition: () -> Boolean) {
         Thread.sleep(50)
     }
 }
+
+/** Reads the peer's bidirectional stream credit on the channel's event loop, which owns it. */
+internal fun QuicChannel.peerAllowedBidiStreams(): Long =
+    eventLoop().submit<Long> { peerAllowedStreams(QuicStreamType.BIDIRECTIONAL) }.get(5, TimeUnit.SECONDS)
