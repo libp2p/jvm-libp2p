@@ -12,12 +12,16 @@ import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.core.dsl.Builder
 import io.libp2p.core.multistream.ProtocolBinding
+import io.libp2p.core.mux.StreamMuxer
+import io.libp2p.core.security.SecureChannel
 import io.libp2p.protocol.Identify
 import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
 import io.libp2p.protocol.waggle.pb.WaggleRpc.TopicSubscription
 import io.libp2p.tools.HostFactory
 import io.libp2p.tools.TestHost
 import io.libp2p.transport.implementation.P2PChannelOverNetty
+import io.mockk.every
+import io.mockk.mockk
 import io.netty.buffer.ByteBufOutputStream
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
@@ -1344,5 +1348,34 @@ class WaggleTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    fun `a stream the muxer refuses outright fails for its connection only`() {
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofHours(1), reopenMaxBackoff = Duration.ofHours(1)))
+        val b = Node()
+        a.connect(b)
+        waitFor("b sees the connection") { b.host.host.network.connections.size == 1 }
+
+        // A connection whose muxer throws when asked for a stream, as a shut-down one may.
+        val refusing = mockk<StreamMuxer.Session> {
+            every { createStream(any<ProtocolBinding<Any>>()) } throws RejectedExecutionException("muxer gone")
+            every { createStream(any<List<ProtocolBinding<Any>>>()) } throws RejectedExecutionException("muxer gone")
+        }
+        val secured = mockk<SecureChannel.Session> { every { remoteId } returns PeerId.random() }
+        val broken = mockk<Connection> {
+            every { closeFuture() } returns CompletableFuture()
+            every { secureSession() } returns secured
+            every { muxerSession() } returns refusing
+        }
+        a.waggle.handleConnection(broken)
+
+        // Succeeds, as for a failure reported later: the other peer gets its subscription, and the
+        // broken connection's failure is reported for it alone, to be retried.
+        a.subscribe()
+        waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
+        waitFor("the failure is reported") { a.failureEvents.isNotEmpty() }
+        assertThat(a.failureEvents.single().cause).isInstanceOf(RejectedExecutionException::class.java)
+        assertThat(a.failureEvents.single().willRetry).isTrue()
     }
 }

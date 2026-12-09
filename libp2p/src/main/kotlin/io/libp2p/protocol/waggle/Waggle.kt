@@ -787,7 +787,15 @@ class Waggle private constructor(
         if (topic in cs.recvStreams || topic in cs.opening) return
         val pending = PendingOpen()
         cs.opening[topic] = pending
-        val promise = cs.connection.muxerSession().createStream(SubscribeBinding(cs, topic))
+        val promise = try {
+            cs.connection.muxerSession().createStream(SubscribeBinding(cs, topic))
+        } catch (e: Exception) {
+            // A muxer that refuses outright, as a shut-down one may: the same as a failed open, for
+            // this connection only, and the caller carries on with the others.
+            cs.opening.remove(topic, pending)
+            recvStreamOpenFailed(cs, topic, e)
+            return
+        }
         pending.stream = promise.stream
         testHooks.afterStreamRequested?.invoke()
         promise.controller
