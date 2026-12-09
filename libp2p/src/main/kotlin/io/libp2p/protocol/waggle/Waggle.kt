@@ -390,6 +390,7 @@ class Waggle private constructor(
                 )
             } catch (e: RejectedExecutionException) {
                 // No deadline, no stream: it would otherwise hold its slot for good.
+                logger.debug("Could not schedule the Waggle handshake timeout, closing the stream", e)
                 stream.close()
                 null
             }
