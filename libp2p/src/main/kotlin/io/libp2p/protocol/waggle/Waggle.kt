@@ -485,7 +485,7 @@ class Waggle private constructor(
             // Released whether the task runs, is dropped once we are closed, or is refused.
             onEventThread(ifClosed = release) {
                 try {
-                    handleReceived(cs, topic, msg)
+                    handleReceived(cs, topic, stream, msg)
                 } finally {
                     release()
                 }
@@ -674,8 +674,10 @@ class Waggle private constructor(
         false
     }
 
-    private fun handleReceived(cs: ConnState, topic: WBytes, msg: ObjectPieces) {
-        if (connections[cs.connection] !== cs) return
+    private fun handleReceived(cs: ConnState, topic: WBytes, stream: Stream, msg: ObjectPieces) {
+        // Only from the topic's current stream: after an unsubscribe and a new subscribe, a frame
+        // still queued from the old stream belongs to neither.
+        if (connections[cs.connection] !== cs || cs.recvStreams[topic] !== stream) return
         val handler = subscribedTopics[topic] ?: return
         cs.reopenAttempts.remove(topic)
         handler.onMessage(
