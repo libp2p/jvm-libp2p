@@ -4,6 +4,7 @@
 package io.libp2p.protocol.waggle
 
 import com.google.protobuf.ByteString
+import com.google.protobuf.CodedOutputStream
 import io.libp2p.core.Connection
 import io.libp2p.core.ConnectionClosedException
 import io.libp2p.core.NoSuchRemoteProtocolException
@@ -13,9 +14,12 @@ import io.libp2p.core.dsl.Builder
 import io.libp2p.core.multistream.ProtocolBinding
 import io.libp2p.protocol.Identify
 import io.libp2p.protocol.waggle.pb.WaggleRpc.ObjectPieces
+import io.libp2p.protocol.waggle.pb.WaggleRpc.TopicSubscription
 import io.libp2p.tools.HostFactory
 import io.libp2p.tools.TestHost
 import io.libp2p.transport.implementation.P2PChannelOverNetty
+import io.netty.buffer.ByteBufOutputStream
+import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
@@ -138,6 +142,22 @@ class WaggleTest {
         fun openSilentStream(other: Node): Stream {
             val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch as Stream) }
             return connect(other).muxerSession().createStream(silent).controller.get(5, TimeUnit.SECONDS)
+        }
+
+        /** Opens a raw /waggle/1.0 stream to [other], subscribes to [t] on it, and closes our write side. */
+        fun subscribeAndHalfClose(other: Node, t: ByteArray): Stream {
+            val stream = openSilentStream(other)
+            val handshake = TopicSubscription.newBuilder().setTopicID(ByteString.copyFrom(t)).build().toByteArray()
+            val frame = Unpooled.buffer().also {
+                CodedOutputStream.newInstance(ByteBufOutputStream(it)).apply {
+                    writeUInt32NoTag(handshake.size)
+                    flush()
+                }
+                it.writeBytes(handshake)
+            }
+            stream.writeAndFlush(frame)
+            stream.closeWrite()
+            return stream
         }
 
         fun trySend(to: PeerId, pieces: ByteArray): Throwable? =
@@ -584,9 +604,10 @@ class WaggleTest {
 
     @Test
     fun `handshake timers do not outlive their stream`() {
-        val eventThread = eventThread(ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true })
         val a = Node()
-        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofHours(1)), eventThread)
+        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofHours(1)))
+        val timers = CopyOnWriteArrayList<java.util.concurrent.Future<*>>()
+        b.waggle.testHooks.handshakeTimeoutScheduled = { timers += it }
         a.connect(b)
 
         // One stream completes its handshake, another closes before sending one.
@@ -594,7 +615,9 @@ class WaggleTest {
         waitFor("b sees a's subscription") { b.subscribedPeers.size == 1 }
         a.openSilentStream(b).close()
 
-        waitFor("no timer left") { eventThread.queue.isEmpty() }
+        // Both timers, due in an hour, are cancelled rather than left on the streams' event loop.
+        waitFor("two timers") { timers.size == 2 }
+        waitFor("both cancelled") { timers.all { it.isCancelled } }
     }
 
     @Test
@@ -1001,13 +1024,45 @@ class WaggleTest {
     @Test
     fun `a send whose message cannot be built frees its pending slot`() {
         val a = Node(WaggleConfig(maxPendingSends = 1))
-        a.waggle.beforeSendBuild = { throw IllegalStateException("build failure") }
+        a.waggle.testHooks.beforeSendBuild = { throw IllegalStateException("build failure") }
 
         assertThat(runCatching { a.waggle.send(topic, PeerId.random(), byteArrayOf(1), null, null) }.exceptionOrNull())
             .hasMessage("build failure")
-        a.waggle.beforeSendBuild = null
+        a.waggle.testHooks.beforeSendBuild = null
 
         // With one slot, a leaked one would turn this into a QueueFullException.
         assertThat(a.trySend(PeerId.random(), byteArrayOf(1))).isInstanceOf(PeerNotSubscribedException::class.java)
+    }
+
+    @Test
+    fun `an inbound stream keeps its slot until its queued handshake has been handled`() {
+        val eventThread = eventThread()
+        val a = Node()
+        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 2, handshakeTimeout = Duration.ofMinutes(1)), eventThread)
+        a.connect(b)
+
+        // b's event thread is held, as by a slow topic handler. Each stream sends its handshake and
+        // goes away (b closes it on our write-close, which arrives after the handshake), so its
+        // handshake task sits queued for an event thread that is not free.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        try {
+            (1..2).forEach { i ->
+                val churned = a.subscribeAndHalfClose(b, "topic-$i".toByteArray())
+                waitFor("b closed stream $i") { churned.closeFuture().isDone }
+            }
+            // Both slots are still taken by the queued handshakes: the next stream is refused.
+            val refused = a.openSilentStream(b)
+            waitFor("the next stream refused") { refused.closeFuture().isDone }
+        } finally {
+            release.countDown()
+        }
+
+        // Once the event thread has handled them, the slots are free again.
+        waitFor("slots released") {
+            val stream = a.openSilentStream(b)
+            Thread.sleep(100)
+            !stream.closeFuture().isDone.also { stream.close() }
+        }
     }
 }

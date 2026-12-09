@@ -120,9 +120,8 @@ class Waggle private constructor(
 
     private val listeners = CopyOnWriteArrayList<WaggleEventListener>()
 
-    /** Tests only: runs where [send] builds its message, to make that step throw. */
-    @Volatile
-    internal var beforeSendBuild: (() -> Unit)? = null
+    /** Tests only. */
+    internal val testHooks = WaggleTestHooks()
 
     private class PeerState(val peerId: PeerId) {
         val connections = ArrayList<ConnState>()
@@ -282,7 +281,7 @@ class Waggle private constructor(
         val t: WBytes
         val msg: ObjectPieces
         try {
-            beforeSendBuild?.invoke()
+            testHooks.beforeSendBuild?.invoke()
             t = WBytes(topic.copyOf())
             val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
             metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
@@ -419,9 +418,13 @@ class Waggle private constructor(
             stream.close()
             return CompletableFuture.completedFuture(Unit)
         }
+        // The slot is held by the stream and, once it has sent its handshake, by the handshake's task
+        // on the event thread too: it is free again only when both are gone, so a remote cannot
+        // pile up queued handshakes by closing streams while the event thread is busy.
+        val slot = InboundSlot(count)
         handshaking += stream
         stream.closeFuture().thenRun {
-            count.decrementAndGet()
+            slot.release()
             handshaking -= stream
         }
         // close() may have run its cleanup since the check above, and so missed this stream.
@@ -434,8 +437,21 @@ class Waggle private constructor(
         stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
         stream.pushHandler(ProtobufDecoder(TopicSubscription.getDefaultInstance()))
         stream.pushHandler(ProtobufEncoder())
-        stream.pushHandler(SendStreamHandler(stream))
+        stream.pushHandler(SendStreamHandler(stream, slot))
         return CompletableFuture.completedFuture(Unit)
+    }
+
+    /** One slot under maxInboundStreamsPerConnection, held by any number of holders. */
+    private class InboundSlot(private val count: AtomicInteger) {
+        private val holders = AtomicInteger(1)
+
+        fun retain() {
+            holders.incrementAndGet()
+        }
+
+        fun release() {
+            if (holders.decrementAndGet() == 0) count.decrementAndGet()
+        }
     }
 
     /** The open inbound stream count of [conn], created on first use and dropped when [conn] closes. */
@@ -467,7 +483,7 @@ class Waggle private constructor(
     }
 
     /** Handler on a stream the remote opened. Reads the handshake, then the stream is write-only. */
-    private inner class SendStreamHandler(val stream: Stream) : ChannelInboundHandlerAdapter() {
+    private inner class SendStreamHandler(val stream: Stream, private val slot: InboundSlot) : ChannelInboundHandlerAdapter() {
         private var subscribed = false
         private lateinit var channel: Channel
 
@@ -486,7 +502,7 @@ class Waggle private constructor(
                     },
                     config.handshakeTimeout.toMillis(),
                     TimeUnit.MILLISECONDS
-                )
+                ).also { timer -> testHooks.handshakeTimeoutScheduled?.invoke(timer) }
             } catch (e: RejectedExecutionException) {
                 // No deadline, no stream: it would otherwise hold its slot for good.
                 logger.debug("Could not schedule the Waggle handshake timeout, closing the stream", e)
@@ -521,7 +537,20 @@ class Waggle private constructor(
                 return
             }
             val topic = WBytes(msg.topicID.toByteArray())
-            onEventThread(ifClosed = { stream.close() }) { remoteSubscribed(this, topic) }
+            // The task holds the stream's slot until it has run, or been dropped.
+            slot.retain()
+            onEventThread(
+                ifClosed = {
+                    slot.release()
+                    stream.close()
+                }
+            ) {
+                try {
+                    remoteSubscribed(this, topic)
+                } finally {
+                    slot.release()
+                }
+            }
         }
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -909,4 +938,15 @@ internal fun waggleFrameSize(objectIdSize: Int, metadataSize: Int?, piecesSize: 
     return field(OBJECT_ID_FIELD, objectIdSize) +
         (metadataSize?.let { field(PIECES_METADATA_FIELD, it) } ?: 0L) +
         (piecesSize?.let { field(PIECES_FIELD, it) } ?: 0L)
+}
+
+/** Points where tests observe or interfere with Waggle. Unset, they cost one volatile read. */
+internal class WaggleTestHooks {
+    /** Runs where send builds its message, to make that step throw. */
+    @Volatile
+    var beforeSendBuild: (() -> Unit)? = null
+
+    /** Gets each inbound stream's handshake timeout, as scheduled on the stream's Netty event loop. */
+    @Volatile
+    var handshakeTimeoutScheduled: ((java.util.concurrent.Future<*>) -> Unit)? = null
 }
