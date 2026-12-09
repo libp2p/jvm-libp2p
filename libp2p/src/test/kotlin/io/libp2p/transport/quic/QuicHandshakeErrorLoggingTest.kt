@@ -6,8 +6,9 @@ import io.libp2p.etc.types.hasCauseOfType
 import io.libp2p.tools.TestLogAppender
 import io.netty.channel.DefaultChannelPipeline
 import io.netty.channel.EventLoop
-import io.netty.channel.SingleThreadEventLoop
 import io.netty.handler.codec.quic.QuicException
+import io.netty.util.concurrent.AbstractScheduledEventExecutor
+import io.netty.util.concurrent.SingleThreadEventExecutor
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.LogEvent
 import org.assertj.core.api.Assertions.assertThat
@@ -39,9 +40,9 @@ class QuicHandshakeErrorLoggingTest {
                 .listen("/ip4/127.0.0.1/udp/0/quic-v1")
                 .build()
             host.start().get(5, TimeUnit.SECONDS)
-            try {
+            TestLogAppender().install().use { logs ->
                 val listener = transport!!.listenerChannelsByFamily.getValue(AddressFamily.IPV4)
-                TestLogAppender().install().use { logs ->
+                try {
                     DatagramSocket().use { socket ->
                         val pkt = undecryptableInitial()
                         socket.send(DatagramPacket(pkt, pkt.size, listener.localAddress()))
@@ -55,15 +56,19 @@ class QuicHandshakeErrorLoggingTest {
                     assertThat(quicFailure!!.level).isEqualTo(Level.DEBUG)
                     assertThat(quicFailure.thrown.toString()).contains("QUICHE_ERR_CRYPTO_FAIL")
                     // The server-side QUIC channel lives on the listener's event loop, and the
-                    // failure is handled and the channel closed there. Once that loop has nothing
-                    // left to run, anything this packet led to has been logged.
+                    // failure is handled and the channel closed there, including anything that
+                    // closing schedules to run later.
                     awaitIdle(listener.eventLoop())
-                    assertThat(logs.logs.filter(::isQuicOrPipelineTailWarning))
-                        .describedAs("WARN or ERROR from QUIC or from the Netty pipeline tail")
-                        .isEmpty()
+                } finally {
+                    host.stop().get(5, TimeUnit.SECONDS)
                 }
-            } finally {
-                host.stop().get(5, TimeUnit.SECONDS)
+
+                // Keep capturing until the host has stopped, so anything logged while the listener
+                // closes is checked too.
+                assertThat(listener.eventLoop().isTerminated).describedAs("listener event loop terminated").isTrue()
+                assertThat(logs.logs.filter(::isQuicOrPipelineTailWarning))
+                    .describedAs("WARN or ERROR from QUIC or from the Netty pipeline tail")
+                    .isEmpty()
             }
         }
     }
@@ -86,13 +91,25 @@ class QuicHandshakeErrorLoggingTest {
         }
     }
 
-    /** Waits until [eventLoop] has run every queued task, including tasks those tasks queued. */
+    /**
+     * Waits until [eventLoop] has no task queued or scheduled. pendingTasks() alone misses tasks
+     * scheduled with a delay, and Netty cancels those at shutdown instead of running them, so
+     * stopping the host before they ran would hide anything they log.
+     */
     private fun awaitIdle(eventLoop: EventLoop) {
+        val loop = eventLoop as SingleThreadEventExecutor
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (eventLoop.submit<Int> { (eventLoop as SingleThreadEventLoop).pendingTasks() }.get(5, TimeUnit.SECONDS) > 0) {
+        while (loop.submit<Boolean> { loop.pendingTasks() > 0 || nextScheduledTaskNano(loop) >= 0 }.get(5, TimeUnit.SECONDS)) {
             assertThat(System.nanoTime()).describedAs("event loop still busy").isLessThan(deadline)
+            Thread.sleep(10)
         }
     }
+
+    /** Nanoseconds until the next scheduled task of [loop] is due, or -1 if none is scheduled. Netty keeps this protected. */
+    private fun nextScheduledTaskNano(loop: SingleThreadEventExecutor): Long =
+        AbstractScheduledEventExecutor::class.java.getDeclaredMethod("nextScheduledTaskNano")
+            .apply { isAccessible = true }
+            .invoke(loop) as Long
 
     /**
      * A syntactically valid QUIC v1 Initial (RFC 9000 §17.2.2) with no token and an all-zero
