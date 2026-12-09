@@ -206,6 +206,25 @@ class WaggleTest {
 
     private fun eventThread() = eventThread(Executors.newSingleThreadScheduledExecutor())
 
+    /**
+     * Runs [block] while [connection]'s Netty event loop is blocked, so no write on the connection or
+     * its streams can complete (and release its send budget) until [block] returns.
+     */
+    private fun <T> withNettyLoopHeld(connection: Connection, block: () -> T): T {
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        (connection as P2PChannelOverNetty).nettyChannel.eventLoop().execute {
+            held.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        check(held.await(5, TimeUnit.SECONDS)) { "Netty event loop not held" }
+        try {
+            return block()
+        } finally {
+            release.countDown()
+        }
+    }
+
     private fun waitFor(what: String, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000
         while (!condition()) {
@@ -446,23 +465,22 @@ class WaggleTest {
 
     @Test
     fun `a full connection queue refuses the send`() {
-        val eventThread = eventThread()
-        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1), eventThread)
+        val a = Node(WaggleConfig(maxQueuedMessagesPerConnection = 1))
         val b = Node()
-        a.connect(b)
+        val connection = a.connect(b)
         subscribeBoth(a, b)
 
-        // Both sends run back to back on a's event thread, before the first write can release its
-        // slot: that release is queued on the event thread too, behind the second send.
-        val release = CountDownLatch(1)
-        eventThread.execute { release.await() }
-        val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
-        val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, byteArrayOf(2))
-        release.countDown()
+        // The first write releases its slot on the connection's Netty thread once it completes, so
+        // hold that thread until the second send has been refused.
+        val first = withNettyLoopHeld(connection) {
+            val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+            val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, byteArrayOf(2))
+            assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+                .isInstanceOf(QueueFullException::class.java)
+            first
+        }
 
         first.get(5, TimeUnit.SECONDS)
-        assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
-            .isInstanceOf(QueueFullException::class.java)
         waitFor("the first message arrives") { b.messages.size == 1 }
         Thread.sleep(200)
         assertThat(b.messages.map { it.objectId[0] }).containsExactly(1)
@@ -470,23 +488,22 @@ class WaggleTest {
 
     @Test
     fun `a full connection byte budget refuses the send`() {
-        val eventThread = eventThread()
         // Room for one 55-byte frame, not two.
-        val a = Node(WaggleConfig(maxFrameSize = 100, maxQueuedBytesPerConnection = 100), eventThread)
+        val a = Node(WaggleConfig(maxFrameSize = 100, maxQueuedBytesPerConnection = 100))
         val b = Node()
-        a.connect(b)
+        val connection = a.connect(b)
         subscribeBoth(a, b)
 
-        // As above: the first write's release is queued behind the second send.
-        val release = CountDownLatch(1)
-        eventThread.execute { release.await() }
-        val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, ByteArray(50))
-        val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, ByteArray(50))
-        release.countDown()
+        // As above: hold the Netty thread that would release the first write's bytes.
+        val first = withNettyLoopHeld(connection) {
+            val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, ByteArray(50))
+            val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, ByteArray(50))
+            assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
+                .isInstanceOf(QueueFullException::class.java)
+            first
+        }
 
         first.get(5, TimeUnit.SECONDS)
-        assertThat(runCatching { second.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause)
-            .isInstanceOf(QueueFullException::class.java)
         waitFor("the first message arrives") { b.messages.size == 1 }
     }
 
