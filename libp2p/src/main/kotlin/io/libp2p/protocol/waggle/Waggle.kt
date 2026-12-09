@@ -86,7 +86,11 @@ private const val PIECES_FIELD = 4
  * inbound budget. Over budget, the subscription stream the next message came on is closed and
  * reopened after a backoff (see [WaggleConfig.maxInboundMessagesPerConnection]).
  *
- * All state lives on a single event thread; handlers and listeners are called on it.
+ * State lives on a single event thread, and handlers and listeners are called on it, except for
+ * what has to be bounded before the event thread sees it. These are atomic or concurrent and also
+ * touched from Netty threads or the caller's: the per-connection outbound (queued) and inbound
+ * message counters, the open inbound stream counts, the streams awaiting their handshake, and
+ * the pending-send counters.
  */
 @ExperimentalWaggleApi
 class Waggle private constructor(
@@ -115,6 +119,10 @@ class Waggle private constructor(
     override val protocolDescriptor = ProtocolDescriptor(WAGGLE_PROTOCOL_ID)
 
     private val listeners = CopyOnWriteArrayList<WaggleEventListener>()
+
+    /** Tests only: runs where [send] builds its message, to make that step throw. */
+    @Volatile
+    internal var beforeSendBuild: (() -> Unit)? = null
 
     private class PeerState(val peerId: PeerId) {
         val connections = ArrayList<ConnState>()
@@ -145,9 +153,11 @@ class Waggle private constructor(
         val reopenTimers = HashMap<WBytes, ScheduledFuture<*>>()
 
         /**
-         * Cancels every timer of this connection. With an executor that removes cancelled tasks
-         * (removeOnCancelPolicy, as the default one does) they then no longer keep it reachable;
-         * other executors hold on to a cancelled task until it would have fired.
+         * Cancels this connection's reopen timers, the only timers it has on Waggle's executor.
+         * (Handshake timeouts are per-stream Netty timers, cancelled in SendStreamHandler.handlerRemoved.)
+         * With an executor that removes cancelled tasks (removeOnCancelPolicy, as the default one
+         * does) they then no longer keep it reachable; other executors hold on to a cancelled task
+         * until it would have fired.
          */
         fun cancelTimers() {
             reopenTimers.values.forEach { it.cancel(false) }
@@ -272,6 +282,7 @@ class Waggle private constructor(
         val t: WBytes
         val msg: ObjectPieces
         try {
+            beforeSendBuild?.invoke()
             t = WBytes(topic.copyOf())
             val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
             metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
@@ -668,9 +679,14 @@ class Waggle private constructor(
      * stream reset during negotiation, is retried like a stream the remote closed.
      */
     private fun recvStreamOpenFailed(cs: ConnState, topic: WBytes, error: Throwable) {
+        // A closed connection: the usual path when the connection goes. Its close is handled
+        // before the failure of its streams, so this returns and nothing is reported, as for every
+        // other stream of a gone connection.
         if (connections[cs.connection] !== cs) return
-        // A closing connection is final too. Its state, not the exception, tells: a stream reset
-        // during negotiation fails with the same ConnectionClosedException, and is worth a retry.
+        // Only a failure handled in the window before that close is, such as a reset queued just
+        // ahead of it, sees the closeFuture done here: final, so as not to promise a retry. The
+        // connection's state decides, not the exception: a stream reset during negotiation fails
+        // with the same ConnectionClosedException as a closing connection, and is worth a retry.
         if (error.hasCauseOfType(NoSuchRemoteProtocolException::class) || cs.connection.closeFuture().isDone) {
             notifyStreamFailed(cs, topic, error, false)
         } else if (wantsRecvStream(cs, topic)) {
