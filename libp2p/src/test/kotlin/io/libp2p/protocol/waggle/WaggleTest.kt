@@ -1516,4 +1516,54 @@ class WaggleTest {
 
         assertThat(a.waggle.chosenSendStreams().get(5, TimeUnit.SECONDS)).isZero()
     }
+
+    @Test
+    fun `a send skips a stream that closed before the event thread heard of it`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val c = Node()
+        val first = c.connect(a)
+        waitFor("a sees the first connection") { a.host.host.network.connections.size == 1 }
+        val second = c.dialAdditionalConnection(a)
+
+        // c subscribes to a on both connections, as the Rust implementation does.
+        val arrived = CopyOnWriteArrayList<Int>()
+        fun subscribeOn(connection: Connection): Stream {
+            val stream = c.openSilentStream(a, connection)
+            stream.pushHandler(LimitedProtobufVarint32FrameDecoder(65536))
+            stream.pushHandler(ProtobufDecoder(ObjectPieces.getDefaultInstance()))
+            stream.pushHandler(object : ChannelInboundHandlerAdapter() {
+                override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
+                    arrived += (msg as ObjectPieces).objectID.byteAt(0).toInt()
+                }
+            })
+            c.writeRawHandshake(stream, topic)
+            return stream
+        }
+        val onFirst = subscribeOn(first)
+        subscribeOn(second)
+        waitFor("a sees both subscriptions") { a.subscribedPeers.size == 2 }
+        // Chooses the stream on a's primary connection, the first.
+        a.waggle.send(topic, c.peerId, byteArrayOf(0), null, byteArrayOf(0)).get(5, TimeUnit.SECONDS)
+
+        // That stream closes for good while a send waits for a's event thread, which only learns
+        // of the close after running the send.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val sent = try {
+            val sent = a.waggle.send(topic, c.peerId, byteArrayOf(1), null, byteArrayOf(1))
+            onFirst.close()
+            waitFor("a's side closed") {
+                a.host.host.streams.count { !it.isInitiator && it.getProtocol().getNow(null) == WAGGLE_PROTOCOL_ID } == 1
+            }
+            sent
+        } finally {
+            release.countDown()
+        }
+
+        // It goes over the subscription still open.
+        sent.get(5, TimeUnit.SECONDS)
+        waitFor("both arrived") { arrived.size == 2 }
+        assertThat(arrived).containsExactly(0, 1)
+    }
 }

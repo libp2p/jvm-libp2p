@@ -165,14 +165,20 @@ class Waggle private constructor(
          * subscribed there, or else any.
          */
         fun sendStream(topic: WBytes): Pair<ConnState, SendStreamHandler>? {
-            chosen[topic]?.also { (cs, handler) -> if (cs.sendStreams[topic] === handler) return cs to handler }
-            val cs = primary?.takeIf { topic in it.sendStreams } ?: connections.firstOrNull { topic in it.sendStreams }
-            if (cs == null) {
-                chosen.remove(topic)
-                return null
-            }
+            chosen[topic]?.also { (cs, handler) -> if (cs.sendStreams[topic] === handler && usable(cs, handler)) return cs to handler }
+            chosen.remove(topic)
+            val cs = primary?.takeIf { usable(it, topic) } ?: connections.firstOrNull { usable(it, topic) } ?: return null
             return (cs to cs.sendStreams.getValue(topic)).also { chosen[topic] = it }
         }
+
+        private fun usable(cs: ConnState, topic: WBytes) = cs.sendStreams[topic]?.let { usable(cs, it) } ?: false
+
+        /**
+         * Still in [ConnState.sendStreams] is not enough: Netty may have finished closing the stream,
+         * or its connection, before the event thread has run the callback that removes it.
+         */
+        private fun usable(cs: ConnState, handler: SendStreamHandler) =
+            !handler.stream.closeFuture().isDone && !cs.connection.closeFuture().isDone
     }
 
     private class ConnState(val connection: Connection, val peer: PeerState) {
