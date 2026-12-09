@@ -4,8 +4,10 @@
 package io.libp2p.protocol.waggle
 
 import io.libp2p.core.Connection
+import io.libp2p.core.NoSuchRemoteProtocolException
 import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
+import io.libp2p.core.dsl.Builder
 import io.libp2p.core.multistream.ProtocolBinding
 import io.libp2p.protocol.Identify
 import io.libp2p.tools.HostFactory
@@ -38,7 +40,8 @@ class WaggleTest {
         config: WaggleConfig = WaggleConfig(),
         executor: ScheduledExecutorService? = null,
         /** Registered before the recording listener below. */
-        firstListener: WaggleEventListener? = null
+        firstListener: WaggleEventListener? = null,
+        hostModifier: Builder.() -> Unit = {}
     ) {
         val waggle = (if (executor == null) Waggle(config) else Waggle(config, executor)).also { waggles += it }
         val messages = CopyOnWriteArrayList<Message>()
@@ -69,7 +72,9 @@ class WaggleTest {
                 }
             })
             hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify(), waggle)
+            hostFactory.hostBuilderModifier = hostModifier
             host = hostFactory.createHost()
+            hostFactory.hostBuilderModifier = {}
         }
 
         val peerId: PeerId get() = host.peerId
@@ -750,5 +755,55 @@ class WaggleTest {
         Thread.sleep(200)
         assertThat(received).containsExactly(2)
         assertThat(a.messages).isEmpty()
+    }
+
+    @Test
+    fun `a subscription stream that failed to open for another reason than the protocol is retried`() {
+        // b resets every stream a opens, before multistream negotiation can finish.
+        var resetting = true
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)))
+        val b = Node(
+            hostModifier = {
+                debug { streamPreHandler.addHandler { stream -> if (resetting && !stream.isInitiator) stream.close() } }
+            }
+        )
+        a.connect(b)
+        a.subscribe()
+
+        waitFor("the failed open is reported") { a.streamFailures.isNotEmpty() }
+        assertThat(a.streamFailures.first()).isTrue()
+        assertThat(a.streamFailureCauses.first()).isNotNull()
+        resetting = false
+        waitFor("subscribed after a retry") { b.subscribedPeers.size == 1 }
+    }
+
+    @Test
+    fun `a peer that does not speak Waggle is reported once and not retried`() {
+        val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(10)))
+        hostFactory.protocols = listOf<ProtocolBinding<Any>>(Identify())
+        val other = hostFactory.createHost()
+        a.host.host.network.connect(other.peerId, other.listenAddress).get(5, TimeUnit.SECONDS)
+
+        a.subscribe()
+
+        waitFor("reported") { a.streamFailures.isNotEmpty() }
+        Thread.sleep(300)
+        assertThat(a.streamFailures).containsExactly(false)
+        assertThat(a.streamFailureCauses.single()).isInstanceOf(NoSuchRemoteProtocolException::class.java)
+    }
+
+    @Test
+    fun `unsubscribing while the stream is still opening never sends the handshake`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+
+        // Back to back on the event thread: the unsubscribe runs while the stream negotiates.
+        val subscribed = a.waggle.subscribe(topic) { _, _, _, _, _ -> }
+        a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
+        subscribed.get(5, TimeUnit.SECONDS)
+
+        Thread.sleep(500)
+        assertThat(b.subscribedPeers).isEmpty()
     }
 }

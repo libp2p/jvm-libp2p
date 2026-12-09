@@ -35,7 +35,8 @@ interface WaggleEventListener {
 
     /**
      * Our subscription stream for [topic] is gone:
-     * - it could not be opened ([cause] is set; typically the peer does not speak Waggle; never retried),
+     * - it could not be opened ([cause] is set). A peer that does not speak Waggle
+     *   ([io.libp2p.core.NoSuchRemoteProtocolException]) is never retried; other failures are,
      * - the remote closed it ([cause] is null), or
      * - we closed it because the connection's inbound queue was full ([cause] is an [InboundQueueFullException]).
      * @param willRetry the stream will be reopened after a backoff. False once out of attempts, or
