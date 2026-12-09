@@ -4,6 +4,7 @@ import io.libp2p.core.Stream
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.SimpleChannelInboundHandler
+import io.netty.util.IllegalReferenceCountException
 import io.netty.util.ReferenceCounted
 
 /**
@@ -30,10 +31,17 @@ class ProtocolMessageHandlerAdapter<TMessage>(
         }
         // Hold an extra reference while the handler runs, so the message can't be freed (e.g. by a
         // write that completes right away) and its object reused by another buffer before we read
-        // the reference count again: we would then release someone else's buffer. A message that was
-        // released already (an upstream bug) makes retain() throw, so it goes to onException instead
-        // of reaching the handler as freed memory.
-        val refCntWhileHandled = msg.retain().refCnt()
+        // the reference count again: we would then release someone else's buffer.
+        val refCntWhileHandled = try {
+            msg.retain().refCnt()
+        } catch (e: IllegalReferenceCountException) {
+            // The message was released already, or its count is at the maximum (both upstream bugs).
+            // Report it instead of delivering it, and release our reference if it's still live.
+            if (msg.refCnt() > 0) {
+                runCatching { msg.release() }.exceptionOrNull()?.let { e.addSuppressed(it) }
+            }
+            throw e
+        }
         val failure = runCatching { channelRead0(ctx, msg) }.exceptionOrNull()
         val cleanupFailure = runCatching {
             val unchanged = msg.refCnt() == refCntWhileHandled

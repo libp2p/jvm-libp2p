@@ -8,8 +8,11 @@ import io.netty.buffer.ByteBuf
 import io.netty.buffer.UnpooledByteBufAllocator
 import io.netty.buffer.UnpooledHeapByteBuf
 import io.netty.channel.embedded.EmbeddedChannel
+import io.netty.util.AbstractReferenceCounted
 import io.netty.util.IllegalReferenceCountException
+import io.netty.util.ReferenceCounted
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 
 class ProtocolMessageHandlerAdapterTest {
@@ -122,6 +125,8 @@ class ProtocolMessageHandlerAdapterTest {
 
         assertThat(msg.refCnt()).isEqualTo(2)
         assertThat(exceptions).isEmpty()
+        msg.release(2) // both references are the handler's now
+        assertThat(msg.inPool).isTrue()
     }
 
     @Test
@@ -146,9 +151,10 @@ class ProtocolMessageHandlerAdapterTest {
     }
 
     @Test
-    fun `balances a handler that retains, writes and releases again once the write is done`() {
+    fun `retain, write, release in listener balances if encoder and listener both run after returning`() {
         // The pattern of Nabu's HttpProtocol.proxyRequest (v0.9.1-quic): retain the message, write it
-        // (the encoder releases it once written), and release it again in the write listener.
+        // (the encoder releases it once written), and release it again in the write listener. It only
+        // balances for some timings, see the unsafe case below.
         val msg = PooledLikeBuffer()
         val pendingWrites = mutableListOf<ByteBuf>()
 
@@ -163,7 +169,7 @@ class ProtocolMessageHandlerAdapterTest {
     }
 
     @Test
-    fun `balances a handler that retains, writes and releases again, all before returning`() {
+    fun `retain, write, release in listener balances if encoder and listener both run before returning`() {
         // Nabu's pattern with a write that completes right away: the encoder and the write listener
         // both release while the handler runs.
         val msg = PooledLikeBuffer()
@@ -179,6 +185,28 @@ class ProtocolMessageHandlerAdapterTest {
         assertThat(msg.refCnt()).isEqualTo(0)
         assertThat(msg.inPool).isTrue()
         assertThat(exceptions).isEmpty()
+    }
+
+    @Test
+    fun `UNSAFE retain, write, release in listener double releases if only the encoder runs before returning`() {
+        // Documents why this pattern is not supported (see ProtocolMessageHandler.onMessage): the
+        // encoder releases the message inside write(), the write promise completes later. The adapter
+        // sees no change and releases the message, so the listener's release is one too many. The
+        // adapter on develop does the same.
+        val msg = PooledLikeBuffer()
+        val pendingListeners = mutableListOf<ByteBuf>()
+
+        EmbeddedChannel(
+            adapter<ByteBuf> {
+                val written = it.retain()
+                written.release() // encoder, inside write()
+                pendingListeners += written // the listener runs once the promise completes
+            }
+        ).writeInbound(msg)
+
+        assertThat(msg.refCnt()).isEqualTo(0)
+        assertThatThrownBy { pendingListeners.single().release() }
+            .isInstanceOf(IllegalReferenceCountException::class.java)
     }
 
     @Test
@@ -247,5 +275,29 @@ class ProtocolMessageHandlerAdapterTest {
 
         assertThat(delivered).isEmpty()
         assertThat(exceptions).singleElement().isInstanceOf(IllegalReferenceCountException::class.java)
+    }
+
+    @Test
+    fun `reports a live message it can't retain and releases it instead of delivering it`() {
+        // E.g. a buffer whose count is at the maximum already
+        val msg = object : AbstractReferenceCounted() {
+            var deallocated = false
+
+            override fun retain(): ReferenceCounted = throw IllegalReferenceCountException(Int.MAX_VALUE, 1)
+
+            override fun deallocate() {
+                deallocated = true
+            }
+
+            override fun touch(hint: Any?): ReferenceCounted = this
+        }
+        val delivered = mutableListOf<ReferenceCounted>()
+
+        EmbeddedChannel(adapter<ReferenceCounted> { delivered += it }).writeInbound(msg)
+
+        assertThat(delivered).isEmpty()
+        assertThat(exceptions).singleElement().isInstanceOf(IllegalReferenceCountException::class.java)
+        assertThat(msg.refCnt()).isEqualTo(0)
+        assertThat(msg.deallocated).isTrue()
     }
 }
