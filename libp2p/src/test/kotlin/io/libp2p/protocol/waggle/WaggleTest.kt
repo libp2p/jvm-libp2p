@@ -147,6 +147,13 @@ class WaggleTest {
         /** Opens a raw /waggle/1.0 stream to [other], subscribes to [t] on it, and closes our write side. */
         fun subscribeAndHalfClose(other: Node, t: ByteArray): Stream {
             val stream = openSilentStream(other)
+            writeRawHandshake(stream, t)
+            stream.closeWrite()
+            return stream
+        }
+
+        /** Writes a TopicSubscription for [t], framed, on a raw stream. */
+        fun writeRawHandshake(stream: Stream, t: ByteArray) {
             val handshake = TopicSubscription.newBuilder().setTopicID(ByteString.copyFrom(t)).build().toByteArray()
             val frame = Unpooled.buffer().also {
                 CodedOutputStream.newInstance(ByteBufOutputStream(it)).apply {
@@ -156,8 +163,6 @@ class WaggleTest {
                 it.writeBytes(handshake)
             }
             stream.writeAndFlush(frame)
-            stream.closeWrite()
-            return stream
         }
 
         fun trySend(to: PeerId, pieces: ByteArray): Throwable? =
@@ -1123,7 +1128,7 @@ class WaggleTest {
     }
 
     @Test
-    fun `closing fails pending calls at once and reports when its cleanup has run`() {
+    fun `closing fails pending calls once its cleanup has run and never blocks a waiting continuation`() {
         val eventThread = eventThread()
         val a = Node(executor = eventThread)
         val b = Node()
@@ -1132,19 +1137,24 @@ class WaggleTest {
 
         val release = CountDownLatch(1)
         eventThread.execute { release.await() }
-        val closed = try {
+        val waitedForClose = CompletableFuture<Boolean>()
+        val (pending, closed) = try {
             val pending = a.waggle.subscribers(topic)
+            // A continuation that waits for the close: it must find it complete.
+            pending.whenComplete { _, _ ->
+                waitedForClose.complete(runCatching { a.waggle.closeAsync().get(2, TimeUnit.SECONDS) }.isSuccess)
+            }
             val closed = a.waggle.closeAsync()
-            // The pending call fails right away, so an application shutting its executor down
-            // later, and dropping that call's task, still sees it end.
-            assertThat(runCatching { pending.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(IllegalStateException::class.java)
-            // The cleanup waits for the event thread.
+            // Both wait for the event thread.
             assertThat(closed.isDone).isFalse()
-            closed
+            assertThat(pending.isDone).isFalse()
+            pending to closed
         } finally {
             release.countDown()
         }
         closed.get(5, TimeUnit.SECONDS)
+        assertThat(runCatching { pending.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause).isInstanceOf(IllegalStateException::class.java)
+        assertThat(waitedForClose.get(5, TimeUnit.SECONDS)).isTrue()
         assertThat(a.waggle.closeAsync()).isSameAs(closed)
         waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
     }
@@ -1187,5 +1197,77 @@ class WaggleTest {
         a.subscribe()
 
         waitFor("a got b's answer") { a.messages.size == 1 }
+    }
+
+    @Test
+    fun `a cancelled call keeps its pending slot until its task has run`() {
+        val eventThread = eventThread()
+        val a = Node(WaggleConfig(maxPendingSends = 1), eventThread)
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        try {
+            val first = a.waggle.subscribers(topic)
+            first.cancel(true)
+            // The cancel ends the future, not the queued task, which still holds the slot.
+            val second = a.waggle.subscribers("other".toByteArray())
+            assertThat(runCatching { second.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(QueueFullException::class.java)
+        } finally {
+            release.countDown()
+        }
+        // Once the task has run (behind it on the executor), the slot is free.
+        eventThread.submit {}.get(5, TimeUnit.SECONDS)
+        a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun `a call already running when closing starts completes as it would have`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        waitFor("b sees the connection") { b.host.host.network.connections.size == 1 }
+        // a's connection state exists by the time this ran.
+        a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)
+
+        // The subscribe is running on a's event thread, past its point of no return, when the
+        // close comes.
+        val running = CountDownLatch(1)
+        val closing = CountDownLatch(1)
+        a.waggle.testHooks.afterStreamRequested = {
+            running.countDown()
+            closing.await(5, TimeUnit.SECONDS)
+        }
+        val subscribed = a.waggle.subscribe(topic) { _, _, _, _, _ -> }
+        check(running.await(5, TimeUnit.SECONDS)) { "subscribe did not run" }
+        val closed = a.waggle.closeAsync()
+        closing.countDown()
+
+        subscribed.get(5, TimeUnit.SECONDS)
+        closed.get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun `closing closes an inbound stream whose handshake is still waiting for the event thread`() {
+        val eventThread = eventThread()
+        val a = Node()
+        val b = Node(executor = eventThread)
+        val timers = CopyOnWriteArrayList<java.util.concurrent.Future<*>>()
+        b.waggle.testHooks.handshakeTimeoutScheduled = { timers += it }
+        a.connect(b)
+        val stream = a.openSilentStream(b)
+        waitFor("b has the stream") { timers.size == 1 }
+
+        // b's queue: a hold, the close cleanup, a second hold, then the stream's admission task.
+        val hold = CountDownLatch(1)
+        eventThread.execute { hold.await() }
+        val closed = b.waggle.closeAsync()
+        eventThread.execute { CountDownLatch(1).await() }
+        a.writeRawHandshake(stream, topic)
+        waitFor("b read the handshake") { timers[0].isCancelled }
+        hold.countDown()
+        closed.get(5, TimeUnit.SECONDS)
+        // The application shuts its executor down, dropping the admission task.
+        eventThread.shutdownNow()
+
+        waitFor("the stream closed") { stream.closeFuture().isDone }
     }
 }
