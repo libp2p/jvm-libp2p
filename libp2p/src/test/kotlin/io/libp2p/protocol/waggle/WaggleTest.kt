@@ -147,9 +147,9 @@ class WaggleTest {
          * Opens a /waggle/1.0 stream to [other] and says nothing on it. Through the connection's muxer,
          * not ProtocolBinding.dial: that would pick our own Waggle binding, which closes the stream.
          */
-        fun openSilentStream(other: Node): Stream {
+        fun openSilentStream(other: Node, connection: Connection = connect(other)): Stream {
             val silent = ProtocolBinding.createSimple(WAGGLE_PROTOCOL_ID) { ch -> CompletableFuture.completedFuture(ch as Stream) }
-            return connect(other).muxerSession().createStream(silent).controller.get(5, TimeUnit.SECONDS)
+            return connection.muxerSession().createStream(silent).controller.get(5, TimeUnit.SECONDS)
         }
 
         /** Opens a raw /waggle/1.0 stream to [other], subscribes to [t] on it, and closes our write side. */
@@ -1340,8 +1340,8 @@ class WaggleTest {
                     waitFor("b read handshake $i") { timers.size == i && timers[i - 1].isCancelled }
                 }
             }
-            // One more is one too many: b closes it at once, while still held.
-            val third = a.openSilentStream(b)
+            // One more is one too many, even on another connection: b closes it at once, while held.
+            val third = a.openSilentStream(b, a.dialAdditionalConnection(b))
             a.writeRawHandshake(third, "topic-3".toByteArray())
             waitFor("the third stream closed") { third.closeFuture().isDone }
             assertThat(waiting.none { it.closeFuture().isDone }).isTrue()
@@ -1377,5 +1377,29 @@ class WaggleTest {
         waitFor("the failure is reported") { a.failureEvents.isNotEmpty() }
         assertThat(a.failureEvents.single().cause).isInstanceOf(RejectedExecutionException::class.java)
         assertThat(a.failureEvents.single().willRetry).isTrue()
+    }
+
+    @Test
+    fun `a send goes to the peer it was given, even if the caller reuses the PeerId's bytes`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val sent = try {
+            // A PeerId over a buffer the caller then reuses, before the send has run.
+            val buffer = b.peerId.bytes.copyOf()
+            val sent = a.waggle.send(topic, PeerId(buffer), byteArrayOf(1), null, byteArrayOf(1))
+            PeerId.random().bytes.copyInto(buffer)
+            sent
+        } finally {
+            release.countDown()
+        }
+
+        sent.get(5, TimeUnit.SECONDS)
+        waitFor("b got the frame") { b.messages.size == 1 }
     }
 }

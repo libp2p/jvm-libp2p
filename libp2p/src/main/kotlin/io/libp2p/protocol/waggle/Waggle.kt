@@ -113,7 +113,11 @@ class Waggle private constructor(
     constructor(config: WaggleConfig = WaggleConfig()) : this(config, defaultExecutor(), true)
 
     /**
-     * Runs on [executor], which has to be single threaded. [close] leaves it running. Waggle
+     * Runs on [executor], which has to be single threaded, and must run every task it accepts and
+     * not refuse any while this instance is open, as an unbounded single-thread executor like the
+     * default one does. A refusal is logged and leaves Waggle's view of connections stale: a
+     * dropped connection-close notification, say, keeps a closed connection as its peer's primary,
+     * so a reconnect does not reopen our subscriptions. [close] leaves it running. Waggle
      * cancels its timers on [close] and when a connection goes away; unless [executor] removes
      * cancelled tasks from its queue (`ScheduledThreadPoolExecutor.removeOnCancelPolicy`), a
      * cancelled reopen timer keeps the state it refers to reachable until it would have fired, up
@@ -283,7 +287,7 @@ class Waggle private constructor(
      * closed. The sizes and the pending-send bound are checked before this returns, on the
      * calling thread.
      *
-     * All arrays are copied before this returns, so the caller may reuse them.
+     * All arrays, [peer]'s included, are copied before this returns, so the caller may reuse them.
      */
     fun send(
         topic: ByteArray,
@@ -305,10 +309,13 @@ class Waggle private constructor(
         // Built here, not on the event thread: ByteString.copyFrom copies, and the caller may reuse
         // its buffers once we return. Up to the submit below, a throw must release the reservation.
         val t: WBytes
+        val to: PeerId
         val msg: ObjectPieces
         try {
             testHooks.beforeSendBuild?.invoke()
             t = WBytes(topic.copyOf())
+            // A PeerId compares the array it was built over, which the caller may reuse.
+            to = PeerId(peer.bytes.copyOf())
             val builder = ObjectPieces.newBuilder().setObjectID(ByteString.copyFrom(objectId))
             metadata?.also { builder.piecesMetadata = ByteString.copyFrom(it) }
             pieces?.also { builder.pieces = ByteString.copyFrom(it) }
@@ -319,7 +326,7 @@ class Waggle private constructor(
         }
         val written = CompletableFuture<Unit>()
         submit(release = { releasePendingSend(reserved) }) {
-            val (cs, sendStream) = peers[peer]?.sendStream(t) ?: throw PeerNotSubscribedException()
+            val (cs, sendStream) = peers[to]?.sendStream(t) ?: throw PeerNotSubscribedException()
             // Only the event thread adds, so checking first and adding after cannot overshoot.
             if (cs.queuedMessages.get() >= config.maxQueuedMessagesPerConnection ||
                 cs.queuedBytes.get() + size > config.maxQueuedBytesPerConnection
