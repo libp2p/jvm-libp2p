@@ -368,9 +368,9 @@ class WaggleTest {
 
     @Test
     fun `a subscription the remote closed is reopened after a backoff`() {
-        var accept = false
+        val accept = AtomicBoolean(false)
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)))
-        val b = Node(WaggleConfig(topicFilter = { accept }))
+        val b = Node(WaggleConfig(topicFilter = { accept.get() }))
         a.connect(b)
         a.subscribe()
 
@@ -378,7 +378,7 @@ class WaggleTest {
         assertThat(a.streamFailures.first()).isTrue()
         assertThat(b.subscribedPeers).isEmpty()
 
-        accept = true
+        accept.set(true)
         waitFor("subscription after retry") { b.subscribedPeers.size == 1 }
         b.send(a, 4, null, byteArrayOf(4))
         waitFor("delivery on the reopened stream") { a.messages.size == 1 }
@@ -585,12 +585,12 @@ class WaggleTest {
                 throw NotImplementedError("listener failure")
             }
         }
-        var accept = false
+        val accept = AtomicBoolean(false)
         val a = Node(WaggleConfig(reopenInitialBackoff = Duration.ofMillis(50)), firstListener = vandal)
         val b = Node(
             WaggleConfig(
                 topicFilter = { t ->
-                    val ok = accept
+                    val ok = accept.get()
                     t.fill(0)
                     ok
                 }
@@ -600,7 +600,7 @@ class WaggleTest {
         a.subscribe()
 
         waitFor("the recording listener saw the rejection") { a.streamFailures.isNotEmpty() }
-        accept = true
+        accept.set(true)
         waitFor("subscription after retry") { b.subscribedPeers.size == 1 }
         assertThat(b.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)).containsExactly(a.peerId)
         b.send(a, 4, null, byteArrayOf(4))

@@ -87,6 +87,10 @@ private const val PIECES_FIELD = 4
  * inbound budget. Over budget, the subscription stream the next message came on is closed and
  * reopened after a backoff (see [WaggleConfig.maxInboundMessagesPerConnection]).
  *
+ * Handlers and listeners must not block the event thread. Besides delaying Waggle, a stalled one
+ * lets work queue up behind it: every connection the Host makes queues one task there, even one
+ * that never speaks Waggle, which the Host's connection rate and limits bound, not Waggle.
+ *
  * State lives on a single event thread, and handlers and listeners are called on it, except for
  * what has to be bounded before the event thread sees it. These are atomic or concurrent and also
  * touched from Netty threads or the caller's: the per-connection outbound (queued) and inbound
@@ -96,7 +100,8 @@ private const val PIECES_FIELD = 4
 @ExperimentalWaggleApi
 class Waggle private constructor(
     private val config: WaggleConfig,
-    /** Internal for tests only. */
+    /** Internal for tests only, and hidden from Java. */
+    @get:JvmSynthetic
     internal val executor: ScheduledExecutorService,
     /** True when we created [executor], and so shut it down on [close]. */
     private val ownsExecutor: Boolean
@@ -121,7 +126,8 @@ class Waggle private constructor(
 
     private val listeners = CopyOnWriteArrayList<WaggleEventListener>()
 
-    /** Tests only. */
+    /** Tests only, and hidden from Java. */
+    @get:JvmSynthetic
     internal val testHooks = WaggleTestHooks()
 
     private class PeerState(val peerId: PeerId) {
@@ -245,7 +251,11 @@ class Waggle private constructor(
         peers.values.forEach { peer -> peer.primary?.also { openRecvStream(it, t) } }
     }
 
-    /** Closes our subscription streams for [topic]. */
+    /**
+     * Closes our subscription streams for [topic]. A stream still being opened is cancelled, but its
+     * request stays with the muxer until it settles: subscribing and unsubscribing one topic in
+     * quick succession can queue several, bounded by how fast the application calls.
+     */
     fun unsubscribe(topic: ByteArray): CompletableFuture<Unit> = submitForTopic(topic) { t ->
         if (subscribedTopics.remove(t) != null) {
             connections.values.forEach { cs ->
@@ -399,8 +409,9 @@ class Waggle private constructor(
      * instead, and the future is complete when this returns.
      *
      * Shuts down the event thread if this instance created it, never an executor the application
-     * passed in. Before shutting that one down, wait for this future: with `shutdownNow`, the
-     * cleanup may otherwise never run.
+     * passed in. Do not shut that one down while this future is pending: with `shutdownNow` the
+     * cleanup may never run, and a cleanup the executor refuses runs on the calling thread, where
+     * it can race a Waggle task the executor is still running.
      *
      * The instance stays registered on its Host, if it was: inbound Waggle streams are then closed
      * as they arrive.
@@ -1053,25 +1064,38 @@ internal fun waggleFrameSize(objectIdSize: Int, metadataSize: Int?, piecesSize: 
         (piecesSize?.let { field(PIECES_FIELD, it) } ?: 0L)
 }
 
-/** Points where tests observe or interfere with Waggle. Unset, they cost one volatile read. */
+/**
+ * Points where tests observe or interfere with Waggle. Unset, they cost one volatile read. Hidden
+ * from Java, like the property that holds them.
+ */
 internal class WaggleTestHooks {
     /** Runs on the event thread right after a subscription stream is requested from the muxer. */
     @Volatile
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var afterStreamRequested: (() -> Unit)? = null
 
     /** Runs where send builds its message, to make that step throw. */
     @Volatile
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var beforeSendBuild: (() -> Unit)? = null
 
     /** Runs on the event thread as it writes a subscription stream's handshake. */
     @Volatile
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var handshakeWritten: (() -> Unit)? = null
 
     /** Runs on the stream's Netty thread each time a frame read is queued for the event thread. */
     @Volatile
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var frameQueued: (() -> Unit)? = null
 
     /** Gets each inbound stream's handshake timeout, as scheduled on the stream's Netty event loop. */
     @Volatile
+    @get:JvmSynthetic
+    @set:JvmSynthetic
     var handshakeTimeoutScheduled: ((java.util.concurrent.Future<*>) -> Unit)? = null
 }
