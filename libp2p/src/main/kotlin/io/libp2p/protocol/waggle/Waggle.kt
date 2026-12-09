@@ -23,6 +23,7 @@ import io.netty.handler.codec.protobuf.ProtobufVarint32LengthFieldPrepender
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
@@ -123,9 +124,6 @@ class Waggle private constructor(
         /** Streams the remote opened, by topic: we write ObjectPieces to them. */
         val sendStreams = HashMap<WBytes, SendStreamHandler>()
 
-        /** Streams the remote opened that have not sent their TopicSubscription yet, with their timeout. */
-        val pendingHandshakes = HashMap<Stream, ScheduledFuture<*>>()
-
         /** Streams we opened, by topic: we read ObjectPieces from them. Only on the peer's primary connection. */
         val recvStreams = HashMap<WBytes, Stream>()
         val opening = HashSet<WBytes>()
@@ -140,11 +138,9 @@ class Waggle private constructor(
          * other executors hold on to a cancelled task until it would have fired.
          */
         fun cancelTimers() {
-            pendingHandshakes.values.forEach { it.cancel(false) }
             reopenTimers.values.forEach { it.cancel(false) }
             reopenTimers.clear()
         }
-        var inboundStreams = 0
         var queuedMessages = 0
         var queuedBytes = 0L
 
@@ -155,6 +151,15 @@ class Waggle private constructor(
 
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
     private val closed = AtomicBoolean(false)
+
+    /**
+     * Open inbound streams per connection, counted on the streams' Netty threads, so the cap does
+     * not depend on the event thread being free. An entry goes when its connection closes.
+     */
+    private val inboundStreamCounts = ConcurrentHashMap<Connection, AtomicInteger>()
+
+    /** Inbound streams that have not sent their TopicSubscription yet. Touched from Netty threads. */
+    private val handshaking: MutableSet<Stream> = ConcurrentHashMap.newKeySet()
 
     // Everything below is confined to the event thread.
     private val subscribedTopics = HashMap<WBytes, WaggleTopicHandler>()
@@ -284,8 +289,10 @@ class Waggle private constructor(
                         cs.cancelTimers()
                         cs.recvStreams.values.forEach { it.close() }
                         cs.sendStreams.values.forEach { it.stream.close() }
-                        cs.pendingHandshakes.keys.forEach { it.close() }
                     }
+                    handshaking.forEach { it.close() }
+                    handshaking.clear()
+                    inboundStreamCounts.clear()
                     connections.clear()
                     peers.clear()
                     subscribedTopics.clear()
@@ -313,35 +320,36 @@ class Waggle private constructor(
             stream.close()
             return CompletableFuture.completedFuture(Unit)
         }
+        // Counted from stream open, here on the stream's Netty thread rather than on the event
+        // thread, which a slow topic handler may hold: a stream over the cap is closed before it
+        // gets a pipeline or any queued work.
+        val count = inboundStreamCounter(stream.connection)
+        if (count.incrementAndGet() > config.maxInboundStreamsPerConnection) {
+            count.decrementAndGet()
+            logger.debug("Too many inbound Waggle streams from {}", stream.remotePeerId())
+            stream.close()
+            return CompletableFuture.completedFuture(Unit)
+        }
+        handshaking += stream
+        stream.closeFuture().thenRun {
+            count.decrementAndGet()
+            handshaking -= stream
+        }
         stream.pushHandler(LimitedProtobufVarint32FrameDecoder(config.maxFrameSize))
         stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
         stream.pushHandler(ProtobufDecoder(TopicSubscription.getDefaultInstance()))
         stream.pushHandler(ProtobufEncoder())
-        val handler = SendStreamHandler(stream)
-        stream.pushHandler(handler)
-        onEventThread(ifClosed = { stream.close() }) {
-            // Counted from stream open, so half-open streams cannot exceed the cap.
-            val cs = connState(stream.connection) ?: return@onEventThread
-            cs.inboundStreams++
-            if (cs.inboundStreams > config.maxInboundStreamsPerConnection) {
-                logger.debug("Too many inbound Waggle streams from {}", cs.peer.peerId)
-                stream.close()
-            } else {
-                schedule(config.handshakeTimeout) {
-                    if (cs.pendingHandshakes.remove(stream) != null) {
-                        logger.debug("No Waggle handshake from {} in time", cs.peer.peerId)
-                        stream.close()
-                    }
-                }?.also { cs.pendingHandshakes[stream] = it }
-            }
-            stream.closeFuture().thenRun {
-                onEventThread {
-                    cs.inboundStreams--
-                    cs.pendingHandshakes.remove(stream)?.cancel(false)
-                }
-            }
-        }
+        stream.pushHandler(SendStreamHandler(stream))
         return CompletableFuture.completedFuture(Unit)
+    }
+
+    /** The open inbound stream count of [conn], created on first use and dropped when [conn] closes. */
+    private fun inboundStreamCounter(conn: Connection): AtomicInteger {
+        inboundStreamCounts[conn]?.also { return it }
+        val created = AtomicInteger()
+        return inboundStreamCounts.putIfAbsent(conn, created)
+            // Registered outside putIfAbsent: on a closed connection it runs at once.
+            ?: created.also { conn.closeFuture().thenRun { inboundStreamCounts.remove(conn, created) } }
     }
 
     /** Initiator side: one binding instance per stream, because the topic is a per-stream parameter. */
@@ -364,8 +372,31 @@ class Waggle private constructor(
         private var subscribed = false
         private lateinit var channel: Channel
 
+        /** On the stream's Netty thread, so it fires even while the event thread is held. */
+        private var handshakeTimeout: io.netty.util.concurrent.ScheduledFuture<*>? = null
+
         override fun handlerAdded(ctx: ChannelHandlerContext) {
             channel = ctx.channel()
+            handshakeTimeout = try {
+                ctx.executor().schedule(
+                    {
+                        if (!subscribed) {
+                            logger.debug("No Waggle handshake from {} in time", stream.remotePeerId())
+                            stream.close()
+                        }
+                    },
+                    config.handshakeTimeout.toMillis(),
+                    TimeUnit.MILLISECONDS
+                )
+            } catch (e: RejectedExecutionException) {
+                // No deadline, no stream: it would otherwise hold its slot for good.
+                stream.close()
+                null
+            }
+        }
+
+        override fun handlerRemoved(ctx: ChannelHandlerContext) {
+            handshakeTimeout?.cancel(false)
         }
 
         /**
@@ -381,6 +412,14 @@ class Waggle private constructor(
                 return
             }
             subscribed = true
+            handshakeTimeout?.cancel(false)
+            handshaking -= stream
+            // Checked before copying the topic.
+            if (msg.topicID.size() > config.maxTopicIdSize) {
+                logger.debug("Too long a Waggle topic id from {}", stream.remotePeerId())
+                stream.close()
+                return
+            }
             val topic = WBytes(msg.topicID.toByteArray())
             onEventThread(ifClosed = { stream.close() }) { remoteSubscribed(this, topic) }
         }
@@ -438,12 +477,16 @@ class Waggle private constructor(
             }
             cs.inboundMessages.incrementAndGet()
             cs.inboundBytes.addAndGet(size)
-            onEventThread {
+            val release: () -> Unit = {
+                cs.inboundMessages.decrementAndGet()
+                cs.inboundBytes.addAndGet(-size)
+            }
+            // Released whether the task runs, is dropped once we are closed, or is refused.
+            onEventThread(ifClosed = release) {
                 try {
                     handleReceived(cs, topic, msg)
                 } finally {
-                    cs.inboundMessages.decrementAndGet()
-                    cs.inboundBytes.addAndGet(-size)
+                    release()
                 }
             }
         }
@@ -593,17 +636,14 @@ class Waggle private constructor(
     private fun remoteSubscribed(handler: SendStreamHandler, topic: WBytes) {
         val stream = handler.stream
         val cs = connState(stream.connection)
-        // The handshake is in: its timeout goes, and from here every path but acceptance closes the
-        // stream, which also frees its slot under maxInboundStreamsPerConnection.
-        val wasPending = cs?.pendingHandshakes?.remove(stream)?.also { it.cancel(false) } != null
-        // A stream we refused (over the inbound stream cap, handshake timed out) or that has already
-        // closed is no subscription, even if its handshake was read first. Its pending handshake
-        // entry is gone in the first case, its closeFuture done in the second. A close still in
-        // progress is caught by the closeFuture listener below, as an unsubscribe.
+        // Every path but acceptance closes the stream, which also frees its slot under
+        // maxInboundStreamsPerConnection. A stream that has already closed (its handshake was read
+        // first) is no subscription; a close still in progress is caught by the closeFuture
+        // listener below, as an unsubscribe. Streams over the cap never get this far, and the
+        // handshake timeout cannot fire once the handshake is read: both happen on the stream's
+        // Netty thread.
         if (cs == null ||
-            !wasPending ||
             stream.closeFuture().isDone ||
-            topic.array.size > config.maxTopicIdSize ||
             topic in cs.sendStreams ||
             !topicAllowed(topic)
         ) {
