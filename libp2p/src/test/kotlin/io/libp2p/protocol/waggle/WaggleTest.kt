@@ -1497,4 +1497,23 @@ class WaggleTest {
         waitFor("both arrived") { arrived.size == 2 }
         assertThat(arrived).containsExactly(1, 2)
     }
+
+    @Test
+    fun `the stream chosen for a topic is forgotten once it closes`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+
+        // b follows one topic after another; a sends on each, which chooses its stream.
+        (1..3).forEach { i ->
+            val t = "topic-$i".toByteArray()
+            b.subscribe(t)
+            waitFor("a sees subscription $i") { a.subscribedPeers.size == i }
+            a.send(b, i, null, byteArrayOf(1), t)
+            b.waggle.unsubscribe(t).get(5, TimeUnit.SECONDS)
+            waitFor("a sees unsubscription $i") { a.unsubscribedPeers.size == i }
+        }
+
+        assertThat(a.waggle.chosenSendStreams().get(5, TimeUnit.SECONDS)).isZero()
+    }
 }

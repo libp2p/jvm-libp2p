@@ -144,6 +144,20 @@ class Waggle private constructor(
         /** The stream each topic's messages last went to, by topic. */
         private val chosen = HashMap<WBytes, Pair<ConnState, SendStreamHandler>>()
 
+        fun chosenCount() = chosen.size
+
+        /** Forgets [handler] as [topic]'s stream, if it is: it has closed. */
+        fun forgetSendStream(topic: WBytes, handler: SendStreamHandler) {
+            if (chosen[topic]?.second === handler) chosen.remove(topic)
+        }
+
+        /** Forgets every stream chosen on [cs]: it has closed. */
+        fun forgetSendStreams(cs: ConnState) {
+            chosen.values.removeIf { it.first === cs }
+        }
+
+        fun forgetAllSendStreams() = chosen.clear()
+
         /**
          * The stream to write [topic]'s messages to. Sticky: the one chosen before, for as long as
          * the remote stays subscribed on it, since a stream on another connection could overtake
@@ -297,7 +311,10 @@ class Waggle private constructor(
 
     /**
      * Sends one message to [peer] on [topic]. The peer has to be subscribed to the topic with us;
-     * we do not. Messages to one peer on one topic are written in the order they were sent.
+     * we do not. Messages to one peer on one topic arrive in the order they were sent as long as
+     * they go over the same stream, which they keep to for as long as it stays open. Once it, or
+     * its connection, goes away, later messages take another stream and may overtake those still
+     * in flight on the old one: the draft has no sequencing to restore the order.
      *
      * Completes when the message has been written to the stream. Fails, without queueing
      * anything, with [PeerNotSubscribedException], [QueueFullException] (over `maxPendingSends`
@@ -443,6 +460,10 @@ class Waggle private constructor(
         return submit(release = { releasePendingSend(reserved) }) { block(t) }
     }
 
+    /** Tests only, and hidden from Java: how many streams are chosen for sending, across peers. */
+    @JvmSynthetic
+    internal fun chosenSendStreams(): CompletableFuture<Int> = submit { peers.values.sumOf { it.chosenCount() } }
+
     /** Peers that currently hold a subscription to [topic] with us. */
     fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> = submitForTopic(topic) { t ->
         peers.values.filter { it.sendStream(t) != null }.map { it.peerId.detached() }.toSet()
@@ -511,6 +532,7 @@ class Waggle private constructor(
                 cs.recvStreams.clear()
                 cs.sendStreams.clear()
                 cs.reopenAttempts.clear()
+                cs.peer.forgetAllSendStreams()
                 cs.peer.connections.clear()
                 cs.peer.primary = null
             }
@@ -820,6 +842,7 @@ class Waggle private constructor(
         val peer = cs.peer
         connections.remove(cs.connection)
         cs.cancelTimers()
+        peer.forgetSendStreams(cs)
         peer.connections -= cs
         if (peer.connections.isEmpty()) {
             peers.remove(peer.peerId)
@@ -999,6 +1022,7 @@ class Waggle private constructor(
         cs.sendStreams[topic] = handler
         stream.closeFuture().thenRun {
             onEventThread {
+                cs.peer.forgetSendStream(topic, handler)
                 if (cs.sendStreams[topic] === handler) {
                     cs.sendStreams.remove(topic)
                     notifyListeners { it.onUnsubscribed(peer.peerId.detached(), cs.connection, topic.array.copyOf()) }
