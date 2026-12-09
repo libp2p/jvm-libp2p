@@ -1288,4 +1288,26 @@ class WaggleTest {
         // Runs inline as the first call completes, on the event thread.
         a.waggle.subscribers(topic).thenCompose { a.waggle.subscribers(topic) }.get(5, TimeUnit.SECONDS)
     }
+
+    @Test
+    fun `a send queued while its host stops still settles`() {
+        val eventThread = eventThread()
+        val a = Node(executor = eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        // The send runs only once a's host has stopped and its Netty event loops are gone.
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val written = try {
+            val written = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+            a.host.host.stop().get(10, TimeUnit.SECONDS)
+            written
+        } finally {
+            release.countDown()
+        }
+
+        assertThat(runCatching { written.get(5, TimeUnit.SECONDS) }.exceptionOrNull()).isInstanceOf(ExecutionException::class.java)
+    }
 }

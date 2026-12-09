@@ -327,20 +327,28 @@ class Waggle private constructor(
             val future = sendStream.write(msg)
             cs.queuedMessages.incrementAndGet()
             cs.queuedBytes.addAndGet(size)
-            future.addListener { result ->
-                // Right here, on the stream's Netty thread: the counters are atomic.
-                cs.queuedMessages.decrementAndGet()
-                cs.queuedBytes.addAndGet(-size)
-                if (result.isSuccess) {
-                    written.complete(Unit)
-                } else {
-                    written.completeExceptionally(result.cause())
-                    // A stream that cannot be written to is no subscription any more. Note that a
-                    // QUIC peer that merely stops reading never gets here: its writes stay pending
-                    // in flow control, neither completing nor failing (see the class KDoc).
-                    sendStream.stream.close()
+            val settled = AtomicBoolean(false)
+            val settle = { result: io.netty.util.concurrent.Future<*> ->
+                // Exactly once, from the listener or from the check below. The counters are atomic.
+                if (settled.compareAndSet(false, true)) {
+                    cs.queuedMessages.decrementAndGet()
+                    cs.queuedBytes.addAndGet(-size)
+                    if (result.isSuccess) {
+                        written.complete(Unit)
+                    } else {
+                        written.completeExceptionally(result.cause())
+                        // A stream that cannot be written to is no subscription any more. Note that a
+                        // QUIC peer that merely stops reading never gets here: its writes stay pending
+                        // in flow control, neither completing nor failing (see the class KDoc).
+                        sendStream.stream.close()
+                    }
                 }
             }
+            future.addListener { settle(it) }
+            // Netty notifies the listener on the channel's event loop, and one that is shutting
+            // down may drop the notification: the write it refused has failed already, so settle
+            // it here. A write it accepted still runs, and notifies, before the loop ends.
+            if (future.isDone && sendStream.eventLoopShuttingDown()) settle(future)
         }.whenComplete { _, error ->
             // Once the task has run, the write's own future settles this, even if we close.
             if (error != null) written.completeExceptionally(error)
@@ -596,6 +604,8 @@ class Waggle private constructor(
          * write's future, which completes even when the stream is already closed and its handlers gone.
          */
         fun write(message: ObjectPieces): ChannelFuture = channel.writeAndFlush(message)
+
+        fun eventLoopShuttingDown() = channel.eventLoop().isShuttingDown
 
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
             if (subscribed || msg !is TopicSubscription) {
