@@ -15,20 +15,25 @@ class ProtocolMessageHandlerAdapter<TMessage>(
     }
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-        var release = true
-        var ref = -1
+        if (!acceptInboundMessage(msg)) {
+            ctx.fireChannelRead(msg)
+            return
+        }
+        if (msg !is ReferenceCounted) {
+            channelRead0(ctx, msg)
+            return
+        }
+        // The handler may release the message itself, e.g. by writing it. Hold an extra reference
+        // while it runs, so the message can't be freed and its object reused by another buffer
+        // before we compared the reference count: that would make us release someone else's buffer.
+        val refCnt = msg.retain().refCnt()
         try {
-            if (acceptInboundMessage(msg)) {
-                ref = refCount(msg)
-                @Suppress("UNCHECKED_CAST")
-                channelRead0(ctx, msg)
-            } else {
-                release = false
-                ctx.fireChannelRead(msg)
-            }
+            channelRead0(ctx, msg)
         } finally {
-            if (release) {
-                checkedRelease(ref, msg)
+            val releasedByHandler = msg.refCnt() < refCnt
+            msg.release()
+            if (!releasedByHandler) {
+                msg.release()
             }
         }
     }
@@ -51,24 +56,5 @@ class ProtocolMessageHandlerAdapter<TMessage>(
             pmh.onReadClosed(stream)
         }
         super.userEventTriggered(ctx, evt)
-    }
-
-    // ///////////////////////
-    private fun refCount(obj: Any): Int {
-        return if (obj is ReferenceCounted) {
-            obj.refCnt()
-        } else {
-            -1
-        }
-    }
-
-    private fun checkedRelease(count: Int, obj: Any) {
-        if (count == -1) {
-            return
-        }
-        val rc = obj as ReferenceCounted
-        if (count == rc.refCnt()) {
-            rc.release()
-        }
     }
 }
