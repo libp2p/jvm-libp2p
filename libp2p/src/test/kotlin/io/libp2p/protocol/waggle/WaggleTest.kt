@@ -935,6 +935,8 @@ class WaggleTest {
         val hold = NegotiationHold()
         val a = Node()
         val b = Node(hostModifier = hold.modifier)
+        val handshakes = AtomicInteger()
+        a.waggle.testHooks.handshakeWritten = { handshakes.incrementAndGet() }
         a.connect(b)
 
         // b does not answer multistream until released, so the unsubscribe surely runs while the
@@ -949,6 +951,8 @@ class WaggleTest {
         }
 
         Thread.sleep(500)
+        // a never wrote it, and b never saw it.
+        assertThat(handshakes.get()).isZero()
         assertThat(b.subscribedPeers).isEmpty()
     }
 
@@ -1119,35 +1123,6 @@ class WaggleTest {
     }
 
     @Test
-    fun `unsubscribing after the stream opened but before its handshake went out sends none`() {
-        val a = Node()
-        val b = Node()
-        a.connect(b)
-
-        // a's handshake write waits on the stream's Netty thread: by then the stream is open, and
-        // the task making it our subscription stream is already queued for the event thread.
-        val atHandshake = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        a.waggle.testHooks.beforeHandshakeWrite = {
-            atHandshake.countDown()
-            release.await(10, TimeUnit.SECONDS)
-        }
-        try {
-            a.waggle.subscribe(topic) { _, _, _, _, _ -> }.get(5, TimeUnit.SECONDS)
-            check(atHandshake.await(5, TimeUnit.SECONDS)) { "no handshake write" }
-            a.waggle.testHooks.beforeHandshakeWrite = null
-            // Behind that task, so the unsubscribe finds the opened stream.
-            a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)
-            a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
-        } finally {
-            release.countDown()
-        }
-
-        Thread.sleep(500)
-        assertThat(b.subscribedPeers).isEmpty()
-    }
-
-    @Test
     fun `closing fails pending calls at once and reports when its cleanup has run`() {
         val eventThread = eventThread()
         val a = Node(executor = eventThread)
@@ -1189,5 +1164,28 @@ class WaggleTest {
         assertThat(closed.isDone).isTrue()
         waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
         waitFor("b's subscription stream closed") { b.streamFailures.isNotEmpty() }
+    }
+
+    @Test
+    fun `the first message of a peer that answers our subscription at once is delivered`() {
+        // b sends the moment it sees our subscription.
+        lateinit var b: Node
+        val answer = object : WaggleEventListener {
+            override fun onSubscribed(peer: PeerId, connection: Connection, topic: ByteArray) {
+                b.waggle.send(topic, peer, byteArrayOf(1), null, byteArrayOf(1))
+            }
+        }
+        val a = Node()
+        b = Node(firstListener = answer)
+        a.connect(b)
+
+        // a's event thread pauses right after it asks for the stream, until it has queued b's
+        // answer or a while has passed: whatever a does with the stream, it does after that.
+        val answered = CountDownLatch(1)
+        a.waggle.testHooks.frameQueued = { answered.countDown() }
+        a.waggle.testHooks.afterStreamRequested = { answered.await(2, TimeUnit.SECONDS) }
+        a.subscribe()
+
+        waitFor("a got b's answer") { a.messages.size == 1 }
     }
 }
