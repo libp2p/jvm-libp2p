@@ -36,14 +36,15 @@ import java.util.Date
 /**
  * Libp2pTrustManager validates the peer certificate during the handshake and the server's
  * handshake-waiter checks it again once the channel is active, reading the clock each time. A
- * peer can present a certificate whose validity window starts or ends between the two checks, so
- * a rejection at the second check is remote-triggered: it must be logged at debug, not error, and
- * the connection closed.
+ * peer can present a certificate that expires between the two checks, so a rejection at the
+ * second check is remote-triggered: it must be logged at debug, not error, and the connection
+ * closed. A certificate that was not yet valid is already rejected at the first check, unless the
+ * wall clock steps backwards in between; that case is treated the same way.
  *
  * The handler below mirrors the server's handshake-waiter: [QuicTransport.inboundPeerIdentity] in
  * channelActive and [QuicTransport.onInboundHandshakeException] in exceptionCaught, in front of
- * [QuicConnectionExceptionHandler]. A certificate outside its validity window stands in for one
- * whose window ended (or started) just after the handshake.
+ * [QuicConnectionExceptionHandler]. An expired certificate stands in for one that expired just
+ * after the handshake, and a not-yet-valid one for the backward clock step.
  */
 class QuicInboundCertificateRejectionTest {
 

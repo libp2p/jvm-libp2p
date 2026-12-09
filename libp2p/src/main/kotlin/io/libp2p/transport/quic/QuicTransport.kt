@@ -121,7 +121,9 @@ class QuicTransport(
         } catch (e: InvalidTlsCertificateException) {
             // Libp2pTrustManager accepted this certificate during the handshake, but its validity
             // window is checked against the clock again here, so a peer can present a certificate
-            // that expires (or becomes valid) in between. That is the peer's doing, not a local fault.
+            // that expires in between. A certificate that was not yet valid was already rejected
+            // there; it only fails here first if the wall clock steps backwards. Either way the
+            // certificate is the peer's, not a local fault.
             val channel = ctx.channel()
             logger.debug(
                 "Rejected certificate of inbound peer {} after the handshake, closing",
