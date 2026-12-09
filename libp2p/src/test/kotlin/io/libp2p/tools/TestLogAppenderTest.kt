@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class TestLogAppenderTest {
+    private val loggerName = TestLogAppenderTest::class.java.name
 
     @Test
     fun `uninstall leaves the logging configuration as it was`() {
@@ -21,25 +22,25 @@ class TestLogAppenderTest {
         val rootAppendersBefore = config.rootLogger.appenders.toMap()
 
         val appender = TestLogAppender().install()
-        LogManager.getLogger(TestLogAppenderTest::class.java).warn("captured")
+        LogManager.getLogger(loggerName).warn("captured")
         appender.uninstall()
 
-        assertThat(appender.logs).hasSize(1)
+        assertThat(appender.ownMessages()).containsExactly("captured")
         assertThat(config.appenders).isEqualTo(appendersBefore)
         assertThat(config.rootLogger.appenders).isEqualTo(rootAppendersBefore)
     }
 
     @Test
     fun `overlapping instances each capture events and closing one keeps the other`() {
-        val logger = LogManager.getLogger(TestLogAppenderTest::class.java)
+        val logger = LogManager.getLogger(loggerName)
 
         TestLogAppender().install().use { outer ->
             TestLogAppender().install().use { inner ->
                 logger.warn("both")
-                assertThat(inner.logs.map { it.message.formattedMessage }).containsExactly("both")
+                assertThat(inner.ownMessages()).containsExactly("both")
             }
             logger.warn("outer only")
-            assertThat(outer.logs.map { it.message.formattedMessage }).containsExactly("both", "outer only")
+            assertThat(outer.ownMessages()).containsExactly("both", "outer only")
         }
     }
 
@@ -70,6 +71,11 @@ class TestLogAppenderTest {
             gate.stop()
         }
     }
+
+    // The appender captures every thread's events, and threads left over from earlier tests in
+    // the same JVM can log while these tests run, so assert only on this test's own logger.
+    private fun TestLogAppender.ownMessages() =
+        logs.filter { it.loggerName == loggerName }.map { it.message.formattedMessage }
 
     /** Holds events from [loggerName] until [release] is counted down; lets every other event through. */
     private class GateAppender(private val loggerName: String) :
