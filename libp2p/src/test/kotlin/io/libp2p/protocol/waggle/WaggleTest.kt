@@ -719,24 +719,34 @@ class WaggleTest {
     }
 
     @Test
-    fun `a stream refused before its handshake was handled is never announced`() {
+    fun `a stream that closed while its handshake waited for the event thread is never announced`() {
         val eventThread = eventThread()
         val a = Node()
-        val b = Node(WaggleConfig(maxInboundStreamsPerConnection = 1), eventThread)
+        val b = Node(WaggleConfig(handshakeTimeout = Duration.ofMinutes(1)), eventThread)
+        val timers = CopyOnWriteArrayList<java.util.concurrent.Future<*>>()
+        b.waggle.testHooks.handshakeTimeoutScheduled = { timers += it }
         a.connect(b)
 
-        // With b's event thread held, both of a's streams open and send their handshake before b
-        // counts them. b then refuses the second one, but its handshake is already queued.
+        // b's event thread is held while one admitted stream sends its handshake, which b reads and
+        // queues, and then closes.
         val release = CountDownLatch(1)
         eventThread.execute { release.await() }
-        a.subscribe()
-        a.subscribe("other-topic".toByteArray())
-        Thread.sleep(500)
-        release.countDown()
+        try {
+            val stream = a.openSilentStream(b)
+            a.writeRawHandshake(stream, topic)
+            waitFor("b queued the handshake") { timers.size == 1 && timers[0].isCancelled }
+            stream.close()
+            waitFor("b's side closed") {
+                b.host.host.streams.none { !it.isInitiator && it.getProtocol().getNow(null) == WAGGLE_PROTOCOL_ID }
+            }
+        } finally {
+            release.countDown()
+        }
 
-        waitFor("b accepts a subscription") { b.subscribedPeers.isNotEmpty() }
-        Thread.sleep(300)
-        assertThat(b.subscribedPeers).hasSize(1)
+        // Behind the queued handshake on the event thread.
+        b.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)
+        Thread.sleep(200)
+        assertThat(b.subscribedPeers).isEmpty()
         assertThat(b.unsubscribedPeers).isEmpty()
     }
 
@@ -1400,6 +1410,19 @@ class WaggleTest {
         }
 
         sent.get(5, TimeUnit.SECONDS)
+        waitFor("b got the frame") { b.messages.size == 1 }
+    }
+
+    @Test
+    fun `a PeerId Waggle hands out can be changed without affecting Waggle`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS).single().bytes.fill(0)
+
+        a.send(b, 1, null, byteArrayOf(1))
         waitFor("b got the frame") { b.messages.size == 1 }
     }
 }

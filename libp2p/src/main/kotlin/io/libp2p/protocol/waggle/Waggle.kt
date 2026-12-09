@@ -201,7 +201,7 @@ class Waggle private constructor(
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
     private val closed = AtomicBoolean(false)
 
-    /** Completed once the close cleanup has run. Never handed out: [closeAsync] returns copies. */
+    /** Completed once the close cleanup has run. Never handed out: [closeAsync] returns dependent copies. */
     private val cleanupDone = CompletableFuture<Unit>()
 
     /** API calls whose task has not started, each as the action that fails it; see [submit]. */
@@ -384,6 +384,18 @@ class Waggle private constructor(
 
     private fun <T> failedFuture(e: Throwable) = CompletableFuture<T>().also { it.completeExceptionally(e) }
 
+    /**
+     * A future of its own for each caller, so that cancelling it leaves the original alone. Not
+     * CompletableFuture.copy(): Android has that only from API 31.
+     */
+    private fun <T> CompletableFuture<T>.dependentCopy(): CompletableFuture<T> = thenApply { it }
+
+    /**
+     * A PeerId the application may change: one compares the array it was built over, and ours are
+     * the keys peers are routed by.
+     */
+    private fun PeerId.detached() = PeerId(bytes.copyOf())
+
     /** Why [topic] cannot be used, or null. */
     private fun topicError(topic: ByteArray): Throwable? = when {
         topic.size > config.maxTopicIdSize ->
@@ -414,7 +426,7 @@ class Waggle private constructor(
 
     /** Peers that currently hold a subscription to [topic] with us. */
     fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> = submitForTopic(topic) { t ->
-        peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet()
+        peers.values.filter { it.sendStream(t) != null }.map { it.peerId.detached() }.toSet()
     }
 
     /**
@@ -437,7 +449,7 @@ class Waggle private constructor(
      * as they arrive.
      */
     fun closeAsync(): CompletableFuture<Unit> {
-        if (!closed.compareAndSet(false, true)) return cleanupDone.copy()
+        if (!closed.compareAndSet(false, true)) return cleanupDone.dependentCopy()
         try {
             executor.execute { releaseAll() }
         } catch (e: RejectedExecutionException) {
@@ -447,7 +459,7 @@ class Waggle private constructor(
             releaseAll()
         }
         if (ownsExecutor) executor.shutdown()
-        return cleanupDone.copy()
+        return cleanupDone.dependentCopy()
     }
 
     /** Same as [closeAsync], without waiting for it. */
@@ -916,7 +928,7 @@ class Waggle private constructor(
     }
 
     private fun notifyStreamFailed(cs: ConnState, topic: WBytes, cause: Throwable?, willRetry: Boolean) {
-        notifyListeners { it.onStreamFailed(cs.peer.peerId, cs.connection, topic.array.copyOf(), cause, willRetry) }
+        notifyListeners { it.onStreamFailed(cs.peer.peerId.detached(), cs.connection, topic.array.copyOf(), cause, willRetry) }
     }
 
     /**
@@ -958,11 +970,11 @@ class Waggle private constructor(
             onEventThread {
                 if (cs.sendStreams[topic] === handler) {
                     cs.sendStreams.remove(topic)
-                    notifyListeners { it.onUnsubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
+                    notifyListeners { it.onUnsubscribed(peer.peerId.detached(), cs.connection, topic.array.copyOf()) }
                 }
             }
         }
-        notifyListeners { it.onSubscribed(peer.peerId, cs.connection, topic.array.copyOf()) }
+        notifyListeners { it.onSubscribed(peer.peerId.detached(), cs.connection, topic.array.copyOf()) }
     }
 
     /** [WaggleConfig.topicFilter], with a filter that throws taken as a rejection. */
@@ -981,7 +993,7 @@ class Waggle private constructor(
         val handler = subscribedTopics[topic] ?: return
         cs.reopenAttempts.remove(topic)
         handler.onMessage(
-            cs.peer.peerId,
+            cs.peer.peerId.detached(),
             cs.connection,
             msg.objectID.toByteArray(),
             if (msg.hasPiecesMetadata()) msg.piecesMetadata.toByteArray() else null,
