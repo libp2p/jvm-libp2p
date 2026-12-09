@@ -145,6 +145,18 @@ class Waggle private constructor(
         /** Streams we opened, by topic: we read ObjectPieces from them. Only on the peer's primary connection. */
         val recvStreams = HashMap<WBytes, Stream>()
 
+        /**
+         * The PendingOpen of each stream in [recvStreams]. A stream becomes ours as soon as it has
+         * negotiated, before its handshake is written: removing it cancels the PendingOpen, so a
+         * handshake not written yet is not written at all.
+         */
+        val recvOpens = HashMap<WBytes, PendingOpen>()
+
+        fun removeRecvStream(topic: WBytes): Stream? {
+            recvOpens.remove(topic)?.cancelled = true
+            return recvStreams.remove(topic)
+        }
+
         /** Streams we are opening, by topic. */
         val opening = HashMap<WBytes, PendingOpen>()
         val reopenAttempts = HashMap<WBytes, Int>()
@@ -245,7 +257,7 @@ class Waggle private constructor(
         if (subscribedTopics.remove(t) != null) {
             connections.values.forEach { cs ->
                 cs.opening.remove(t)?.cancel()
-                cs.recvStreams.remove(t)?.close()
+                cs.removeRecvStream(t)?.close()
                 cs.reopenTimers.remove(t)?.cancel(false)
                 // A later subscribe starts afresh, even for a topic we had given up on.
                 cs.reopenAttempts.remove(t)
@@ -400,12 +412,14 @@ class Waggle private constructor(
                     connections.values.forEach { cs ->
                         cs.cancelTimers()
                         cs.opening.values.forEach { it.cancel() }
+                        cs.recvOpens.values.forEach { it.cancelled = true }
                         cs.recvStreams.values.forEach { it.close() }
                         cs.sendStreams.values.forEach { it.stream.close() }
                         // The connection may stay up for other protocols, and its close callback,
                         // which holds this state, skips its cleanup once we are closed.
                         cs.opening.clear()
                         cs.recvStreams.clear()
+                        cs.recvOpens.clear()
                         cs.sendStreams.clear()
                         cs.reopenAttempts.clear()
                         cs.peer.connections.clear()
@@ -615,13 +629,22 @@ class Waggle private constructor(
             // prefix. They are removed later in the same event loop task, so queue the write
             // behind it.
             ctx.executor().execute {
-                // An unsubscribe or close while we negotiated cancelled the stream: no handshake.
-                // PendingOpen.cancel sets the flag before it closes the stream on this thread, so
-                // the handshake is never written after a cancel.
+                testHooks.beforeHandshakeWrite?.invoke()
+                // An unsubscribe or close since the stream opened cancelled it: no handshake. The flag
+                // is set before the stream is closed, which happens on this thread, so the handshake
+                // is never written after a cancel.
                 if (pending.cancelled) {
                     stream.close()
                 } else {
                     ctx.writeAndFlush(TopicSubscription.newBuilder().setTopicID(ByteString.copyFrom(topic.array)).build())
+                        .addListener { written ->
+                            // The peer never got our subscription: close, and the stream goes through
+                            // the usual reopen.
+                            if (!written.isSuccess) {
+                                logger.debug("Could not write the Waggle handshake, closing the stream", written.cause())
+                                stream.close()
+                            }
+                        }
                 }
             }
         }
@@ -660,6 +683,7 @@ class Waggle private constructor(
                     release()
                 }
             }
+            testHooks.frameQueued?.invoke()
         }
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
@@ -729,6 +753,7 @@ class Waggle private constructor(
                         !wantsRecvStream(cs, topic) || topic in cs.recvStreams -> stream.close()
                         else -> {
                             cs.recvStreams[topic] = stream
+                            cs.recvOpens[topic] = pending
                             stream.closeFuture().thenRun { onEventThread { recvStreamClosed(cs, topic, stream) } }
                         }
                     }
@@ -764,14 +789,14 @@ class Waggle private constructor(
      */
     private fun recvStreamClosed(cs: ConnState, topic: WBytes, stream: Stream) {
         if (cs.recvStreams[topic] !== stream) return // we closed it ourselves
-        cs.recvStreams.remove(topic)
+        cs.removeRecvStream(topic)
         if (wantsRecvStream(cs, topic)) reopenRecvStream(cs, topic, null)
     }
 
     /** We closed [stream] because the connection's inbound queue was full. Reopened like a remote close. */
     private fun recvStreamOverflowed(cs: ConnState, topic: WBytes, stream: Stream) {
         if (cs.recvStreams[topic] !== stream) return
-        cs.recvStreams.remove(topic)
+        cs.removeRecvStream(topic)
         if (wantsRecvStream(cs, topic)) reopenRecvStream(cs, topic, InboundQueueFullException())
     }
 
@@ -979,6 +1004,14 @@ internal class WaggleTestHooks {
     /** Runs where send builds its message, to make that step throw. */
     @Volatile
     var beforeSendBuild: (() -> Unit)? = null
+
+    /** Runs on the stream's Netty thread right before a subscription stream's handshake is written. */
+    @Volatile
+    var beforeHandshakeWrite: (() -> Unit)? = null
+
+    /** Runs on the stream's Netty thread each time a frame read is queued for the event thread. */
+    @Volatile
+    var frameQueued: (() -> Unit)? = null
 
     /** Gets each inbound stream's handshake timeout, as scheduled on the stream's Netty event loop. */
     @Volatile

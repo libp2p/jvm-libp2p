@@ -867,14 +867,21 @@ class WaggleTest {
 
         // With a's event thread held, a re-subscribes, then b sends on the old stream: that frame's
         // delivery task is queued behind the unsubscribe and the new subscribe.
+        val queued = AtomicInteger()
+        a.waggle.testHooks.frameQueued = { queued.incrementAndGet() }
         val release = CountDownLatch(1)
         eventThread.execute { release.await() }
-        a.waggle.unsubscribe(topic)
         val received = CopyOnWriteArrayList<Int>()
-        val resubscribed = a.waggle.subscribe(topic) { _, _, objectId, _, _ -> received += objectId[0].toInt() }
-        b.send(a, 1, null, byteArrayOf(1))
-        Thread.sleep(300)
-        release.countDown()
+        val resubscribed = try {
+            a.waggle.unsubscribe(topic)
+            val resubscribed = a.waggle.subscribe(topic) { _, _, objectId, _, _ -> received += objectId[0].toInt() }
+            b.send(a, 1, null, byteArrayOf(1))
+            // a has read the frame off the old stream and queued it, behind the calls above.
+            waitFor("a queued the frame from the old stream") { queued.get() == 1 }
+            resubscribed
+        } finally {
+            release.countDown()
+        }
         resubscribed.get(5, TimeUnit.SECONDS)
 
         // Only what comes on the new stream reaches the new handler.
@@ -1109,5 +1116,34 @@ class WaggleTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    fun `unsubscribing after the stream opened but before its handshake went out sends none`() {
+        val a = Node()
+        val b = Node()
+        a.connect(b)
+
+        // a's handshake write waits on the stream's Netty thread: by then the stream is open, and
+        // the task making it our subscription stream is already queued for the event thread.
+        val atHandshake = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        a.waggle.testHooks.beforeHandshakeWrite = {
+            atHandshake.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        try {
+            a.waggle.subscribe(topic) { _, _, _, _, _ -> }.get(5, TimeUnit.SECONDS)
+            check(atHandshake.await(5, TimeUnit.SECONDS)) { "no handshake write" }
+            a.waggle.testHooks.beforeHandshakeWrite = null
+            // Behind that task, so the unsubscribe finds the opened stream.
+            a.waggle.subscribers(topic).get(5, TimeUnit.SECONDS)
+            a.waggle.unsubscribe(topic).get(5, TimeUnit.SECONDS)
+        } finally {
+            release.countDown()
+        }
+
+        Thread.sleep(500)
+        assertThat(b.subscribedPeers).isEmpty()
     }
 }
