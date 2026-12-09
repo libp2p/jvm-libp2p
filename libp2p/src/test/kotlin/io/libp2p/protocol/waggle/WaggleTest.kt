@@ -1065,4 +1065,49 @@ class WaggleTest {
             !stream.closeFuture().isDone.also { stream.close() }
         }
     }
+
+    @Test
+    fun `a topic too long for a peer to accept is refused on the calling thread`() {
+        val a = Node(WaggleConfig(maxFrameSize = 100))
+        val tooLong = ByteArray(WaggleConfig().maxTopicIdSize + 1)
+        // Within maxTopicIdSize, but its TopicSubscription would not fit maxFrameSize.
+        val tooLongForTheFrame = ByteArray(100)
+        val peer = PeerId.random()
+
+        listOf(tooLong, tooLongForTheFrame).forEach { t ->
+            val calls = listOf(
+                a.waggle.subscribe(t) { _, _, _, _, _ -> },
+                a.waggle.unsubscribe(t),
+                a.waggle.subscribers(t),
+                a.waggle.send(t, peer, byteArrayOf(1), null, null)
+            )
+            calls.forEach { call ->
+                assertThat(runCatching { call.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(IllegalArgumentException::class.java)
+            }
+        }
+    }
+
+    @Test
+    fun `calls the event thread has not taken up yet count against the pending bound, topic bytes included`() {
+        val eventThread = eventThread()
+        val a = Node(WaggleConfig(maxFrameSize = 100, maxPendingSends = 2, maxPendingSendBytes = 100), eventThread)
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        try {
+            // A 60-byte topic: two sends of a few bytes each no longer fit 100 bytes.
+            val topic60 = ByteArray(60)
+            val first = a.waggle.send(topic60, PeerId.random(), byteArrayOf(1), null, null)
+            val second = a.waggle.send(topic60, PeerId.random(), byteArrayOf(1), null, null)
+            assertThat(runCatching { second.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(QueueFullException::class.java)
+            assertThat(first.isDone).isFalse()
+
+            // Control calls take a pending slot too: with the send above, the second is one too many.
+            val subscribed = a.waggle.subscribe("t1".toByteArray()) { _, _, _, _, _ -> }
+            val refused = a.waggle.subscribers("t2".toByteArray())
+            assertThat(runCatching { refused.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(QueueFullException::class.java)
+            assertThat(subscribed.isDone).isFalse()
+        } finally {
+            release.countDown()
+        }
+    }
 }

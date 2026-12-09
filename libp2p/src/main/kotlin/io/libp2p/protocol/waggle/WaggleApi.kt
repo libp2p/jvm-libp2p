@@ -55,12 +55,13 @@ data class WaggleConfig(
     /** Bytes handed to a connection and not yet written, across all its topics. */
     val maxQueuedBytesPerConnection: Long = 4L * 1024 * 1024,
     /**
-     * Messages passed to `send` that the event thread has not taken up yet, across all peers. Over
-     * this, `send` fails at once with [QueueFullException]. Bounds what an application sending
-     * faster than the event thread drains can make us hold before the per-connection budget applies.
+     * Calls (`send`, `subscribe`, `unsubscribe`, `subscribers`) that the event thread has not taken
+     * up yet, across all peers. Over this, a call fails at once with [QueueFullException]. Bounds
+     * what an application calling faster than the event thread drains can make us hold, before the
+     * per-connection budget applies to a send.
      */
     val maxPendingSends: Int = 10_000,
-    /** Bytes of the messages counted by [maxPendingSends]. */
+    /** Bytes of the calls counted by [maxPendingSends]: their topic, plus a send's message. */
     val maxPendingSendBytes: Long = 64L * 1024 * 1024,
     /**
      * Messages read from a connection and not yet handled by their [WaggleTopicHandler]. One more

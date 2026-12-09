@@ -40,7 +40,8 @@ import java.util.concurrent.atomic.AtomicLong
 @ExperimentalWaggleApi
 const val WAGGLE_PROTOCOL_ID = "/waggle/1.0"
 
-// Field numbers of ObjectPieces in waggle.proto.
+// Field numbers in waggle.proto: TopicSubscription's, then ObjectPieces'.
+private const val TOPIC_ID_FIELD = 1
 private const val OBJECT_ID_FIELD = 2
 private const val PIECES_METADATA_FIELD = 3
 private const val PIECES_FIELD = 4
@@ -218,15 +219,20 @@ class Waggle private constructor(
 
     // ---- Public API ---------------------------------------------------------------------------
 
+    /*
+     * subscribe, unsubscribe, subscribers and send check the topic on the calling thread, and fail
+     * with IllegalArgumentException when it is longer than maxTopicIdSize or its TopicSubscription
+     * would not fit maxFrameSize: a peer configured like us would refuse it. Each call then counts
+     * against maxPendingSends and maxPendingSendBytes (its topic, plus a send's message) until the
+     * event thread takes it up, and fails with QueueFullException over either.
+     */
+
     /**
      * Opens a subscription stream for [topic] to every current and future peer. Every message a
      * peer sends on it goes to [handler]. Fails if the topic is already subscribed.
      */
-    fun subscribe(topic: ByteArray, handler: WaggleTopicHandler): CompletableFuture<Unit> {
-        // Copied here, not on the event thread: the caller may reuse its buffer once we return.
-        val t = WBytes(topic.copyOf())
-        return submit { subscribe(t, handler) }
-    }
+    fun subscribe(topic: ByteArray, handler: WaggleTopicHandler): CompletableFuture<Unit> =
+        submitForTopic(topic) { t -> subscribe(t, handler) }
 
     private fun subscribe(t: WBytes, handler: WaggleTopicHandler) {
         check(t !in subscribedTopics) { "already subscribed to this topic" }
@@ -235,17 +241,14 @@ class Waggle private constructor(
     }
 
     /** Closes our subscription streams for [topic]. */
-    fun unsubscribe(topic: ByteArray): CompletableFuture<Unit> {
-        val t = WBytes(topic.copyOf())
-        return submit {
-            if (subscribedTopics.remove(t) != null) {
-                connections.values.forEach { cs ->
-                    cs.opening.remove(t)?.cancel()
-                    cs.recvStreams.remove(t)?.close()
-                    cs.reopenTimers.remove(t)?.cancel(false)
-                    // A later subscribe starts afresh, even for a topic we had given up on.
-                    cs.reopenAttempts.remove(t)
-                }
+    fun unsubscribe(topic: ByteArray): CompletableFuture<Unit> = submitForTopic(topic) { t ->
+        if (subscribedTopics.remove(t) != null) {
+            connections.values.forEach { cs ->
+                cs.opening.remove(t)?.cancel()
+                cs.recvStreams.remove(t)?.close()
+                cs.reopenTimers.remove(t)?.cancel(false)
+                // A later subscribe starts afresh, even for a topic we had given up on.
+                cs.reopenAttempts.remove(t)
             }
         }
     }
@@ -257,8 +260,9 @@ class Waggle private constructor(
      * Completes when the message has been written to the stream. Fails, without queueing
      * anything, with [PeerNotSubscribedException], [QueueFullException] (over `maxPendingSends`
      * or over the connection's budget), [IllegalArgumentException] when the message exceeds
-     * `maxFrameSize`, or [IllegalStateException] once this instance is closed. The size and the
-     * pending-send bound are checked before this returns, on the calling thread.
+     * `maxFrameSize` or the topic is too long, or [IllegalStateException] once this instance is
+     * closed. The sizes and the pending-send bound are checked before this returns, on the
+     * calling thread.
      *
      * All arrays are copied before this returns, so the caller may reuse them.
      */
@@ -270,12 +274,15 @@ class Waggle private constructor(
         pieces: ByteArray?
     ): CompletableFuture<Unit> {
         if (closed.get()) return failedFuture(IllegalStateException("Waggle is closed"))
-        // Size and pending bound first, on the calling thread, before we copy and hold anything.
+        // Sizes and pending bound first, on the calling thread, before we copy and hold anything.
+        topicError(topic)?.also { return failedFuture(it) }
         val size = waggleFrameSize(objectId.size, metadata?.size, pieces?.size)
         if (size > config.maxFrameSize) {
             return failedFuture(IllegalArgumentException("frame of $size bytes exceeds maxFrameSize ${config.maxFrameSize}"))
         }
-        if (!reservePendingSend(size)) return failedFuture(QueueFullException())
+        // The topic is copied and held too, so it counts.
+        val reserved = size + topic.size
+        if (!reservePendingSend(reserved)) return failedFuture(QueueFullException())
         // Built here, not on the event thread: ByteString.copyFrom copies, and the caller may reuse
         // its buffers once we return. Up to the submit below, a throw must release the reservation.
         val t: WBytes
@@ -288,7 +295,7 @@ class Waggle private constructor(
             pieces?.also { builder.pieces = ByteString.copyFrom(it) }
             msg = builder.build()
         } catch (e: Throwable) {
-            releasePendingSend(size)
+            releasePendingSend(reserved)
             throw e
         }
         val written = CompletableFuture<Unit>()
@@ -321,7 +328,7 @@ class Waggle private constructor(
             }
         }.whenComplete { _, error ->
             // Every path ends here exactly once: run, failed, refused by the executor, or closed.
-            releasePendingSend(size)
+            releasePendingSend(reserved)
             if (error != null) written.completeExceptionally(error)
         }
         return written
@@ -344,10 +351,37 @@ class Waggle private constructor(
 
     private fun <T> failedFuture(e: Throwable) = CompletableFuture<T>().also { it.completeExceptionally(e) }
 
+    /** Why [topic] cannot be used, or null. */
+    private fun topicError(topic: ByteArray): Throwable? = when {
+        topic.size > config.maxTopicIdSize ->
+            IllegalArgumentException("topic of ${topic.size} bytes exceeds maxTopicIdSize ${config.maxTopicIdSize}")
+        CodedOutputStream.computeByteArraySize(TOPIC_ID_FIELD, topic) > config.maxFrameSize ->
+            IllegalArgumentException("a TopicSubscription for a topic of ${topic.size} bytes exceeds maxFrameSize ${config.maxFrameSize}")
+        else -> null
+    }
+
+    /**
+     * Runs [block] with a copy of [topic] on the event thread, once [topic] passed [topicError] and
+     * the call got a pending slot, which it holds until the event thread takes it up.
+     */
+    private fun <T> submitForTopic(topic: ByteArray, block: (WBytes) -> T): CompletableFuture<T> {
+        if (closed.get()) return failedFuture(IllegalStateException("Waggle is closed"))
+        topicError(topic)?.also { return failedFuture(it) }
+        val reserved = topic.size.toLong()
+        if (!reservePendingSend(reserved)) return failedFuture(QueueFullException())
+        val t = try {
+            // Copied here, not on the event thread: the caller may reuse its buffer once we return.
+            WBytes(topic.copyOf())
+        } catch (e: Throwable) {
+            releasePendingSend(reserved)
+            throw e
+        }
+        return submit { block(t) }.also { it.whenComplete { _, _ -> releasePendingSend(reserved) } }
+    }
+
     /** Peers that currently hold a subscription to [topic] with us. */
-    fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> {
-        val t = WBytes(topic.copyOf())
-        return submit { peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet() }
+    fun subscribers(topic: ByteArray): CompletableFuture<Set<PeerId>> = submitForTopic(topic) { t ->
+        peers.values.filter { it.sendStream(t) != null }.map { it.peerId }.toSet()
     }
 
     /**
