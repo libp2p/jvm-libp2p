@@ -196,8 +196,8 @@ class Waggle private constructor(
     /** Set once by [close]; from then on event thread tasks are dropped and API calls fail. */
     private val closed = AtomicBoolean(false)
 
-    /** Completed by [closeAsync] once all state is released. */
-    private val closedFuture = CompletableFuture<Unit>()
+    /** Completed once the close cleanup has run. Never handed out: [closeAsync] returns copies. */
+    private val cleanupDone = CompletableFuture<Unit>()
 
     /** API calls whose task has not started, each as the action that fails it; see [submit]. */
     private val pendingCalls: MutableSet<() -> Unit> = ConcurrentHashMap.newKeySet()
@@ -399,7 +399,8 @@ class Waggle private constructor(
     }
 
     /**
-     * Closes every Waggle stream and drops all state; idempotent, and the same future every time.
+     * Closes every Waggle stream and drops all state. Idempotent: every call returns its own future,
+     * all completing together, so cancelling one leaves the others alone.
      *
      * At once: API calls fail with [IllegalStateException] from then on. The future completes once
      * the event thread has released all state and started closing the streams, which close
@@ -417,7 +418,7 @@ class Waggle private constructor(
      * as they arrive.
      */
     fun closeAsync(): CompletableFuture<Unit> {
-        if (!closed.compareAndSet(false, true)) return closedFuture
+        if (!closed.compareAndSet(false, true)) return cleanupDone.copy()
         try {
             executor.execute { releaseAll() }
         } catch (e: RejectedExecutionException) {
@@ -427,7 +428,7 @@ class Waggle private constructor(
             releaseAll()
         }
         if (ownsExecutor) executor.shutdown()
-        return closedFuture
+        return cleanupDone.copy()
     }
 
     /** Same as [closeAsync], without waiting for it. */
@@ -459,11 +460,12 @@ class Waggle private constructor(
             peers.clear()
             subscribedTopics.clear()
         }
-        // Complete first: a call's continuation may wait for this future.
-        closedFuture.complete(Unit)
+        // Complete first: a call's continuation may wait for the close.
+        cleanupDone.complete(Unit)
         // Then the calls whose task has not started, as it might never run: an application may
-        // shut its executor down once this future is complete.
+        // shut its executor down once the close is complete.
         pendingCalls.forEach { it() }
+        pendingCalls.clear()
     }
 
     // ---- libp2p wiring ------------------------------------------------------------------------
@@ -949,23 +951,18 @@ class Waggle private constructor(
      * Runs [block] on the event thread. The future completes with its result, or with the exception
      * it threw, unwrapped.
      *
-     * The call is claimed exactly once, and whoever claims it runs [release]: its task when it
-     * starts while we are open, or else the refusal here, or [closeAsync]'s cleanup, which fails
-     * every call still unclaimed. A task that starts once we are closed leaves it to the cleanup,
-     * which completes the close future before failing the call. So a running call is never failed
-     * under it, the caller cannot release the slot by completing or cancelling the future, and a
-     * continuation that waits for the close never waits for itself.
+     * The call is claimed exactly once, which runs [release]: by its task as it starts while we are
+     * open, before running [block], or else by the executor's refusal or [closeAsync]'s cleanup,
+     * which fail it. A task that starts once we are closed leaves it to the cleanup, which
+     * completes the close future first. So a running call is never failed under it, its pending
+     * slot is free before anything sees its result, and a continuation waiting for the close
+     * never waits for itself.
      */
     private fun <T> submit(release: () -> Unit = {}, block: () -> T): CompletableFuture<T> {
         val result = CompletableFuture<T>()
         val claimed = AtomicBoolean(false)
-        val closedException = { IllegalStateException("Waggle is closed") }
-        val fail: () -> Unit = {
-            if (claimed.compareAndSet(false, true)) {
-                release()
-                result.completeExceptionally(closedException())
-            }
-        }
+        val claim = { claimed.compareAndSet(false, true).also { if (it) release() } }
+        val fail = { if (claim()) result.completeExceptionally(IllegalStateException("Waggle is closed")) }
         // Added before checking closed: closeAsync sets closed before its cleanup fails what it
         // finds, so one of us fails it.
         pendingCalls += fail
@@ -976,24 +973,19 @@ class Waggle private constructor(
         }
         try {
             executor.execute {
-                if (!closed.get() && claimed.compareAndSet(false, true)) {
+                if (!closed.get() && claim()) {
                     pendingCalls -= fail
                     try {
                         result.complete(block())
                     } catch (e: Throwable) {
                         result.completeExceptionally(e)
                         rethrowIfFatal(e)
-                    } finally {
-                        release()
                     }
                 }
             }
         } catch (e: RejectedExecutionException) {
             pendingCalls -= fail
-            if (claimed.compareAndSet(false, true)) {
-                release()
-                result.completeExceptionally(if (closed.get()) closedException() else e)
-            }
+            if (claim()) result.completeExceptionally(if (closed.get()) IllegalStateException("Waggle is closed") else e)
         }
         return result
     }

@@ -1155,7 +1155,8 @@ class WaggleTest {
         closed.get(5, TimeUnit.SECONDS)
         assertThat(runCatching { pending.get(5, TimeUnit.SECONDS) }.exceptionOrNull()?.cause).isInstanceOf(IllegalStateException::class.java)
         assertThat(waitedForClose.get(5, TimeUnit.SECONDS)).isTrue()
-        assertThat(a.waggle.closeAsync()).isSameAs(closed)
+        // Idempotent: a later call gets its own future, already complete.
+        assertThat(a.waggle.closeAsync().isDone).isTrue()
         waitFor("b sees a unsubscribe") { b.unsubscribedPeers.size == 1 }
     }
 
@@ -1269,5 +1270,22 @@ class WaggleTest {
         eventThread.shutdownNow()
 
         waitFor("the stream closed") { stream.closeFuture().isDone }
+    }
+
+    @Test
+    fun `cancelling one closeAsync future leaves the others alone`() {
+        val a = Node()
+        val first = a.waggle.closeAsync()
+        first.cancel(true)
+
+        a.waggle.closeAsync().get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun `a call made from a continuation of the previous one finds its slot free`() {
+        val a = Node(WaggleConfig(maxPendingSends = 1))
+
+        // Runs inline as the first call completes, on the event thread.
+        a.waggle.subscribers(topic).thenCompose { a.waggle.subscribers(topic) }.get(5, TimeUnit.SECONDS)
     }
 }
