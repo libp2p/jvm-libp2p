@@ -354,7 +354,16 @@ class Waggle private constructor(
                         cs.opening.values.forEach { it.cancel() }
                         cs.recvStreams.values.forEach { it.close() }
                         cs.sendStreams.values.forEach { it.stream.close() }
+                        // The connection may stay up for other protocols, and its close callback,
+                        // which holds this state, skips its cleanup once we are closed.
+                        cs.opening.clear()
+                        cs.recvStreams.clear()
+                        cs.sendStreams.clear()
+                        cs.reopenAttempts.clear()
+                        cs.peer.connections.clear()
+                        cs.peer.primary = null
                     }
+                    listeners.clear()
                     handshaking.forEach { it.close() }
                     handshaking.clear()
                     inboundStreamCounts.clear()
