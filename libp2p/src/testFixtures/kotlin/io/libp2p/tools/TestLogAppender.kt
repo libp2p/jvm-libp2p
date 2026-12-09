@@ -5,6 +5,7 @@ import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.core.LogEvent
 import org.apache.logging.log4j.core.Logger
 import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.AbstractConfiguration
 import java.util.concurrent.CopyOnWriteArrayList
 
 class TestLogAppender : AbstractAppender("test", null, null, false, null), AutoCloseable {
@@ -18,8 +19,16 @@ class TestLogAppender : AbstractAppender("test", null, null, false, null), AutoC
     }
 
     fun uninstall() {
+        val rootLogger = LogManager.getRootLogger() as Logger
+        rootLogger.removeAppender(this)
+        // Logger.addAppender also registered this appender by name in the configuration's appender
+        // map, where it would otherwise stay (with its events) for the rest of the JVM. Remove it
+        // only if that entry is this appender, so a configured appender of the same name is kept.
+        val config = rootLogger.context.configuration
+        if (config.appenders[name] === this && config is AbstractConfiguration) {
+            config.removeAppender(name)
+        }
         stop()
-        (LogManager.getRootLogger() as Logger).removeAppender(this)
     }
 
     override fun close() {
