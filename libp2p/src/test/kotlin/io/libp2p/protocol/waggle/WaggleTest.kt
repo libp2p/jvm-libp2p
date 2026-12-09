@@ -637,6 +637,8 @@ class WaggleTest {
             { WaggleConfig(reopenInitialBackoff = Duration.ofNanos(999_999)) },
             { WaggleConfig(reopenInitialBackoff = Duration.ofSeconds(2), reopenMaxBackoff = Duration.ofSeconds(1)) },
             { WaggleConfig(maxReopenAttempts = -1) },
+            { WaggleConfig(maxPendingSends = 0) },
+            { WaggleConfig(maxFrameSize = 2000, maxPendingSendBytes = 1999) },
             // Durations long enough to overflow the backoff maths or Duration.toMillis.
             { WaggleConfig(handshakeTimeout = Duration.ofDays(2)) },
             { WaggleConfig(reopenInitialBackoff = Duration.ofDays(2), reopenMaxBackoff = Duration.ofDays(2)) },
@@ -805,5 +807,42 @@ class WaggleTest {
 
         Thread.sleep(500)
         assertThat(b.subscribedPeers).isEmpty()
+    }
+
+    @Test
+    fun `sends the event thread has not taken up yet are bounded and checked on the calling thread`() {
+        val eventThread = eventThread()
+        val a = Node(WaggleConfig(maxFrameSize = 100, maxPendingSends = 2), eventThread)
+        val b = Node()
+        a.connect(b)
+        subscribeBoth(a, b)
+
+        val release = CountDownLatch(1)
+        eventThread.execute { release.await() }
+        val first = a.waggle.send(topic, b.peerId, byteArrayOf(1), null, byteArrayOf(1))
+        val second = a.waggle.send(topic, b.peerId, byteArrayOf(2), null, byteArrayOf(2))
+        // Both refused at once, while the event thread is still held.
+        val third = a.waggle.send(topic, b.peerId, byteArrayOf(3), null, byteArrayOf(3))
+        val oversized = a.waggle.send(topic, b.peerId, byteArrayOf(4), null, ByteArray(200))
+        assertThat(runCatching { third.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(QueueFullException::class.java)
+        assertThat(runCatching { oversized.getNow(null) }.exceptionOrNull()?.cause).isInstanceOf(IllegalArgumentException::class.java)
+        release.countDown()
+
+        first.get(5, TimeUnit.SECONDS)
+        second.get(5, TimeUnit.SECONDS)
+        // Taken up, so the room is back.
+        a.send(b, 5, null, byteArrayOf(5))
+        waitFor("b got three frames") { b.messages.size == 3 }
+    }
+
+    @Test
+    fun `a send the executor refuses frees its pending slot`() {
+        val shutDown = Executors.newSingleThreadScheduledExecutor().also { it.shutdown() }
+        val a = Node(WaggleConfig(maxPendingSends = 1), shutDown)
+
+        // With one slot, a leaked one would turn the second refusal into a QueueFullException.
+        repeat(2) {
+            assertThat(a.trySend(PeerId.random(), byteArrayOf(1))).isInstanceOf(RejectedExecutionException::class.java)
+        }
     }
 }

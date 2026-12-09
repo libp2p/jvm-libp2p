@@ -54,6 +54,14 @@ data class WaggleConfig(
     /** Bytes handed to a connection and not yet written, across all its topics. */
     val maxQueuedBytesPerConnection: Long = 4L * 1024 * 1024,
     /**
+     * Messages passed to `send` that the event thread has not taken up yet, across all peers. Over
+     * this, `send` fails at once with [QueueFullException]. Bounds what an application sending
+     * faster than the event thread drains can make us hold before the per-connection budget applies.
+     */
+    val maxPendingSends: Int = 10_000,
+    /** Bytes of the messages counted by [maxPendingSends]. */
+    val maxPendingSendBytes: Long = 64L * 1024 * 1024,
+    /**
      * Messages read from a connection and not yet handled by their [WaggleTopicHandler]. One more
      * and we close the subscription stream it came on, drop it, and reopen the stream after a backoff.
      */
@@ -79,6 +87,8 @@ data class WaggleConfig(
         require(maxQueuedMessagesPerConnection > 0) { "maxQueuedMessagesPerConnection must be positive" }
         // A smaller budget would refuse every frame between the two sizes, for good.
         require(maxQueuedBytesPerConnection >= maxFrameSize) { "maxQueuedBytesPerConnection must be at least maxFrameSize" }
+        require(maxPendingSends > 0) { "maxPendingSends must be positive" }
+        require(maxPendingSendBytes >= maxFrameSize) { "maxPendingSendBytes must be at least maxFrameSize" }
         require(maxInboundMessagesPerConnection > 0) { "maxInboundMessagesPerConnection must be positive" }
         // A smaller budget would overflow on every frame between the two sizes, and the stream would
         // be given up on after maxReopenAttempts.
