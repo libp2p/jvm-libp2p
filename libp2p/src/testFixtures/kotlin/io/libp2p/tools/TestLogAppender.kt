@@ -12,8 +12,12 @@ import java.util.concurrent.atomic.AtomicLong
 // log4j matches appenders by name, so each instance gets its own: a second instance with the same
 // name would not be attached to the root logger while the first is, and uninstalling either would
 // detach both.
+// ignoreExceptions = true: log4j snapshots the root logger's appenders before calling them, so a
+// thread that is already logging can still reach this appender after uninstall() stopped it. log4j
+// then reports the stopped appender to its status logger and, unless exceptions are ignored, throws
+// into that thread's log call (e.g. on a Netty event loop, aborting the handler that was logging).
 class TestLogAppender :
-    AbstractAppender("test-" + nextId.incrementAndGet(), null, null, false, null),
+    AbstractAppender("test-" + nextId.incrementAndGet(), null, null, true, null),
     AutoCloseable {
     // Appended from whichever thread logs (e.g. Netty event loops) while tests read it.
     val logs: MutableList<LogEvent> = CopyOnWriteArrayList()
