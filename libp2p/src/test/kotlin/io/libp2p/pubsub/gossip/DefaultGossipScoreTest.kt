@@ -971,9 +971,14 @@ class DefaultGossipScoreTest {
         topicsScoreParams.setTopicParams(otherTopic, topicScoreParams)
         assertThat(score.score(peer.peerId)).isEqualTo(2.0)
 
-        // this topic's params are replaced by an equal instance: recomputed with 2.5 s in mesh
+        // this topic's params are set to an equal instance: nothing changed, so still cached
         topicsScoreParams.setTopicParams(topic, topicScoreParams.copy())
-        assertThat(score.score(peer.peerId)).isEqualTo(2.5)
+        assertThat(score.score(peer.peerId)).isEqualTo(2.0)
+        assertThat(topicsScoreParams[topic]).isSameAs(topicScoreParams)
+
+        // this topic's params are replaced by different ones: recomputed with 2.5 s in mesh
+        topicsScoreParams.setTopicParams(topic, topicScoreParams.copy(timeInMeshWeight = 2.0))
+        assertThat(score.score(peer.peerId)).isEqualTo(5.0)
     }
 
     @Test
