@@ -37,6 +37,7 @@ List of components in the Libp2p spec and their JVM implementation status
 | **Peer Routing**         | [kad-dht](https://github.com/libp2p/specs/blob/master/kad-dht/README.md)                        |                  |
 | **Publish/Subscribe**    | floodsub                                                                                        |     :lemon:      |
 |                          | [gossipsub](https://github.com/libp2p/specs/tree/master/pubsub/gossipsub)                       |  :green_apple:   |
+|                          | [waggle](https://github.com/libp2p/specs/pull/732) **(draft spec)**                             |     :lemon:      |
 | **Storage**              | record                                                                                          |                  |
 | **Other protocols**      | [ping](https://github.com/libp2p/specs/blob/master/ping/ping.md)                                |  :green_apple:   |
 |                          | [identify](https://github.com/libp2p/specs/blob/master/identify/README.md)                      |  :green_apple:   |
