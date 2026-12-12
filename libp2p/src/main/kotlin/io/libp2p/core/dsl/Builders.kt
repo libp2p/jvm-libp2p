@@ -201,8 +201,8 @@ open class Builder {
             listOf(
                 transports.values.map { it(upgrader) },
                 secureTransports.values.map { it(privKey, updatableProtocols) }
-                    .onEach { (it as? QuicTransport)?.streamMultistreamProtocol = streamMultistreamProtocol }
             ).flatten()
+                .onEach { (it as? QuicTransport)?.streamMultistreamProtocol = streamMultistreamProtocol }
 
         val addressBook = addressBook.impl
 

@@ -205,12 +205,23 @@ class QuicTransport(
     }
     private var allocator by lazyVar { AdaptiveByteBufAllocator(true) }
 
+    /** Set by the first [listen] or [dial]. From then on [streamMultistreamProtocol] can't change. */
+    @Volatile
+    private var started = false
+
     /**
      * Multistream protocol used to negotiate application protocols on QUIC streams.
      * The host [io.libp2p.core.dsl.Builder] sets it to its configured `streamMultistreamProtocol`
      * so that stream visitors and debug stream handlers apply to QUIC streams too.
+     *
+     * Can only be set before the transport starts listening or dialing: the listener reads it once,
+     * so changing it later would give inbound and outbound streams of a connection different protocols.
      */
     var streamMultistreamProtocol: MultistreamProtocol = MultistreamProtocolV1
+        set(value) {
+            check(!started) { "streamMultistreamProtocol can't be changed after the transport started listening or dialing" }
+            field = value
+        }
 
     companion object {
         @JvmStatic
@@ -281,6 +292,7 @@ class QuicTransport(
         preHandler: ChannelVisitor<P2PChannel>?
     ): CompletableFuture<Unit> {
         if (closed) throw Libp2pException("Transport is closed")
+        started = true
 
         val channelHandler = serverTransportBuilder(connHandler, preHandler)
 
@@ -325,6 +337,7 @@ class QuicTransport(
         preHandler: ChannelVisitor<P2PChannel>?
     ): CompletableFuture<Connection> {
         if (closed) throw Libp2pException("Transport is closed")
+        started = true
 
         val trustManager = Libp2pTrustManager(Optional.ofNullable(addr.getPeerId()))
         val sslContext = quicSslContext(true, trustManager)
@@ -765,23 +778,35 @@ class QuicTransport(
     class QuicMuxerSession(
         val ch: QuicChannel,
         val connection: ConnectionOverNetty,
-        val streamMultistreamProtocol: MultistreamProtocol = MultistreamProtocolV1
+        val streamMultistreamProtocol: MultistreamProtocol
     ) : StreamMuxer.Session {
 
         override fun <T> createStream(protocols: List<ProtocolBinding<T>>): StreamPromise<T> {
             val multi = streamMultistreamProtocol.createMultistream(protocols)
 
             val controller = CompletableFuture<T>()
+            // Set on the stream's event loop before the createStream future completes
+            var setupFailure: Throwable? = null
 
             val stream = ch.createStream(
                 QuicStreamType.BIDIRECTIONAL,
                 nettyInitializer {
-                    val stream = createStream(it.channel as QuicStreamChannel, connection, true)
-                    val streamHandler = multi.toStreamHandler()
-                    streamHandler.handleStream(stream).forward(controller)
+                    try {
+                        val stream = createStream(it.channel as QuicStreamChannel, connection, true)
+                        val streamHandler = multi.toStreamHandler()
+                        streamHandler.handleStream(stream).forward(controller)
+                    } catch (e: Throwable) {
+                        // Stream visitors and debug handlers run synchronously here. Netty closes the
+                        // stream when the initializer throws but still completes the createStream
+                        // future, so fail the stream and controller with the cause, like on TCP.
+                        setupFailure = e
+                        controller.completeExceptionally(e)
+                        throw e
+                    }
                 }
             ).toCompletableFuture()
                 .thenApply {
+                    setupFailure?.let { e -> throw e }
                     it.attr(STREAM).get()
                 }
                 .forwardException(controller)
