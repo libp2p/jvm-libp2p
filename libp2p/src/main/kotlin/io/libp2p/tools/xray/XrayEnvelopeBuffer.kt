@@ -27,6 +27,8 @@ internal class XrayEnvelopeBuffer(private val maxBytes: Long) {
 
     val hasUnsent get() = unsent.isNotEmpty()
 
+    val unsentCount get() = unsent.size
+
     /** Makes room for [cost] bytes by evicting sent envelopes; false if the unsent ones alone are too many. */
     fun makeRoom(cost: Long): Boolean {
         while (bytes + cost > maxBytes && sent.isNotEmpty()) {

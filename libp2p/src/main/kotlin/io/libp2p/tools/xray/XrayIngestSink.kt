@@ -3,6 +3,7 @@ package io.libp2p.tools.xray
 import com.google.protobuf.UnsafeByteOperations
 import io.libp2p.core.PeerId
 import io.libp2p.tools.xray.pb.XrayProto.ClientHello
+import io.libp2p.tools.xray.pb.XrayProto.Envelope
 import io.libp2p.tools.xray.pb.XrayProto.ServerHello
 import org.slf4j.LoggerFactory
 import java.io.BufferedInputStream
@@ -22,16 +23,22 @@ import java.util.concurrent.CountDownLatch
  */
 internal class XrayIngestSink(
     private val probe: XrayProbe,
-    ingestAddress: String,
+    private val host: String,
+    private val port: Int,
     private val localPeerId: PeerId,
     private val clientName: String,
     private val writeTimeout: Duration
 ) : Thread("xray-ingest-sink") {
 
-    private val host = ingestAddress.substringBeforeLast(':')
-    private val port = ingestAddress.substringAfterLast(':').toInt()
+    /** The write progress of one session; the watchdog only ever closes that session's socket. */
+    private class WriteProgress(val socket: Socket) {
+        /** System.nanoTime() of the last progress of the current write, 0 when not writing. */
+        @Volatile
+        var sinceNs = 0L
+    }
+
     private val bootId = ByteArray(16).also { SecureRandom().nextBytes(it) }
-    private val startedAtNs = ManagementFactory.getRuntimeMXBean().startTime * 1_000_000L
+    private val startedAtNs = processStartNs()
     val attached = CountDownLatch(1)
 
     @Volatile
@@ -40,9 +47,11 @@ internal class XrayIngestSink(
     // guarded by this
     private var socket: Socket? = null
 
-    /** System.nanoTime() when the current write started, 0 when not writing. */
     @Volatile
-    private var writeStartedNs = 0L
+    private var progress: WriteProgress? = null
+
+    // sink thread only
+    private var lastWarnNs = 0L
 
     init {
         isDaemon = true
@@ -60,6 +69,12 @@ internal class XrayIngestSink(
                     if (!closed) logger.debug("xray ingest connection to $host:$port failed: $e")
                 } catch (e: InterruptedException) {
                     break
+                } catch (e: Exception) {
+                    // a probe bug must not end the sink: the probe would overflow and never resync
+                    if (!closed) {
+                        warn("xray ingest session failed, resyncing", e)
+                        probe.resync()
+                    }
                 }
                 if (!closed) {
                     try {
@@ -79,6 +94,7 @@ internal class XrayIngestSink(
     private fun openSocket(): Socket? = if (closed) null else Socket().also { socket = it }
 
     private fun session(s: Socket) {
+        val sessionProgress = WriteProgress(s).also { progress = it }
         // resolved on every attempt, so a failed or changed lookup recovers
         val address = probe.resolveAddress(host, port)
         if (address.isUnresolved) throw UnknownHostException(host)
@@ -93,7 +109,10 @@ internal class XrayIngestSink(
             .setBootId(UnsafeByteOperations.unsafeWrap(bootId))
             .setStartedAtNs(startedAtNs)
             .build()
-        withDeadline(out) { XrayWire.write(out, XrayWire.CLIENT_HELLO, hello) }
+        sessionProgress.sinceNs = System.nanoTime()
+        XrayWire.write(out, XrayWire.CLIENT_HELLO, hello)
+        out.flush()
+        sessionProgress.sinceNs = 0
         val input = BufferedInputStream(s.getInputStream())
         val serverHello = XrayWire.read(input, XrayWire.SERVER_HELLO, ServerHello.parser())
         if (serverHello.protocolVersion != XrayWire.INGEST_PROTOCOL_VERSION) {
@@ -102,8 +121,8 @@ internal class XrayIngestSink(
         s.soTimeout = 0
         val backendGone = watchForClose(input)
 
-        val catchUp = probe.catchUp(serverHello.lastAckedSeq)
-        withDeadline(out) { catchUp.forEach { XrayWire.write(out, XrayWire.ENVELOPE, it) } }
+        val catchUp = probe.catchUp(serverHello.lastAckedSeq) ?: return
+        write(out, sessionProgress, catchUp)
         logger.info(
             "xray probe attached to $host:$port as source ${serverHello.sourceId}" +
                 if (catchUp.isEmpty()) ", replaying from seq ${serverHello.lastAckedSeq + 1}" else " with a snapshot"
@@ -111,26 +130,44 @@ internal class XrayIngestSink(
         attached.countDown()
 
         while (!closed && backendGone.count > 0) {
-            val batch = probe.nextBatch(POLL_MS, BATCH_BYTES)
-            if (batch.isNotEmpty()) withDeadline(out) { batch.forEach { XrayWire.write(out, XrayWire.ENVELOPE, it) } }
+            val batch = probe.nextBatch(POLL_MS, BATCH_BYTES) ?: return
+            if (batch.isNotEmpty()) write(out, sessionProgress, batch)
         }
         if (backendGone.count == 0L) throw IOException("xray backend closed the connection")
     }
 
-    /** Runs [writes] and flushes [out] under the write deadline enforced by [watchWrites]. */
-    private inline fun withDeadline(out: BufferedOutputStream, writes: () -> Unit) {
-        writeStartedNs = System.nanoTime()
+    /**
+     * Writes and flushes [envs]. The write deadline applies to progress: it restarts with every envelope,
+     * so a large snapshot over a slow but healthy link is not cut off.
+     *
+     * An envelope over the ingest cap would make the backend drop the session, and would be replayed again
+     * on every reconnect, so it is dropped. A dropped live envelope leaves a gap, so the probe resyncs.
+     */
+    private fun write(out: BufferedOutputStream, progress: WriteProgress, envs: List<Envelope>) {
         try {
-            writes()
+            for (env in envs) {
+                if (env.serializedSize > XrayWire.MAX_MESSAGE_SIZE) {
+                    warn("xray envelope of ${env.serializedSize} bytes is over the ingest cap, dropping it", null)
+                    if (env.seq != 0L) {
+                        probe.resync()
+                        break
+                    }
+                    continue
+                }
+                progress.sinceNs = System.nanoTime()
+                XrayWire.write(out, XrayWire.ENVELOPE, env)
+            }
+            progress.sinceNs = System.nanoTime()
             out.flush()
         } finally {
-            writeStartedNs = 0
+            progress.sinceNs = 0
         }
     }
 
     /**
      * A socket timeout only covers reads: a backend that stays connected but stops reading would block
-     * a write forever. Closes the socket when a write takes longer than [writeTimeout], so the sink reconnects.
+     * a write forever. Closes the session's socket when a write makes no progress for [writeTimeout],
+     * so the sink reconnects.
      */
     private fun watchWrites() {
         val timeoutNs = writeTimeout.toNanos()
@@ -140,10 +177,11 @@ internal class XrayIngestSink(
             } catch (e: InterruptedException) {
                 return
             }
-            val started = writeStartedNs
-            if (started != 0L && System.nanoTime() - started > timeoutNs) {
-                logger.debug("xray ingest write blocked for more than $writeTimeout, reconnecting")
-                closeSocket()
+            val current = progress ?: continue
+            val since = current.sinceNs
+            if (since != 0L && System.nanoTime() - since > timeoutNs) {
+                logger.debug("xray ingest write made no progress for $writeTimeout, reconnecting")
+                current.socket.close()
             }
         }
     }
@@ -168,9 +206,15 @@ internal class XrayIngestSink(
         return gone
     }
 
-    @Synchronized
-    private fun closeSocket() {
-        socket?.close()
+    /** Logs at warn at most once per [WARN_INTERVAL_NS], at debug otherwise. */
+    private fun warn(message: String, e: Throwable?) {
+        val now = System.nanoTime()
+        if (lastWarnNs == 0L || now - lastWarnNs > WARN_INTERVAL_NS) {
+            lastWarnNs = now
+            logger.warn(message, e)
+        } else {
+            logger.debug(message, e)
+        }
     }
 
     /** Stops the sink and waits for its thread to finish. */
@@ -192,5 +236,15 @@ internal class XrayIngestSink(
         private const val BUFFER_SIZE = 64 * 1024
         private const val WATCHDOG_PERIOD_MS = 250L
         private const val CLOSE_TIMEOUT_MS = 5000L
+        private const val WARN_INTERVAL_NS = 60_000_000_000L
+
+        /** The process start time; `java.management` is missing on Android and some jlinked runtimes. */
+        private fun processStartNs(): Long =
+            try {
+                ManagementFactory.getRuntimeMXBean().startTime * 1_000_000L
+            } catch (e: LinkageError) {
+                logger.debug("java.management is not available, using the sink start time as the process start time", e)
+                System.currentTimeMillis() * 1_000_000L
+            }
     }
 }
