@@ -42,6 +42,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.management.ManagementFactory
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -50,8 +51,12 @@ import java.time.Duration
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 class XrayProbeTest {
 
@@ -367,15 +372,23 @@ class XrayProbeTest {
                     exchange("1")
                     assertThat(ingest.hellos.first().peerId.toByteArray()).isEqualTo(hosts.probed.peerId.bytes)
                     assertThat(ingest.hellos.first().clientName).isEqualTo("jvm-libp2p-test")
+                    assertThat(ingest.hellos.first().startedAtNs).isEqualTo(ManagementFactory.getRuntimeMXBean().startTime * 1_000_000L)
 
-                    // drop the ingest connection: the probe must reconnect and resend a snapshot
-                    // containing the already open meshsub streams
+                    // drop the ingest connection: the backend still has our state, so the probe replays what it missed
                     ingest.current!!.close()
-                    waitFor { ingest.sessions.size == 2 && ingest.sessions[1].any { it.hasSnapshotEnd() } }
-                    val snapshot = ingest.sessions[1].takeWhile { !it.hasSnapshotEnd() }
+                    waitFor { ingest.sessions.size == 2 }
+                    exchange("2")
+                    assertThat(ingest.serverHellos[1].lastAckedSeq).isPositive()
+                    assertThat(ingest.sessions[1]).noneMatch { it.hasSnapshotStart() }
+
+                    // a backend that lost our state gets a snapshot with the open meshsub streams
+                    ingest.forgetState()
+                    ingest.current!!.close()
+                    waitFor { ingest.sessions.size == 3 && ingest.sessions[2].any { it.hasSnapshotEnd() } }
+                    val snapshot = ingest.sessions[2].takeWhile { !it.hasSnapshotEnd() }
                     assertThat(snapshot).allMatch { it.seq == 0L }
                     assertThat(Decoded(snapshot).protocols.values).anyMatch { it.startsWith("/meshsub/") }
-                    exchange("2")
+                    exchange("3")
 
                     assertThat(ingest.applied).noneMatch {
                         it.hasStreamChunk() && String(it.streamChunk.data.toByteArray()).contains("/multistream/")
@@ -544,6 +557,156 @@ class XrayProbeTest {
             every { isInitiator } returns false
             every { closeFuture() } returns CompletableFuture()
             every { pushHandler(capture(handler)) } answers { channel.pipeline().addLast(handler.captured) }
+        }
+    }
+
+    @Test
+    fun `reconnect in the middle of an RPC keeps the stream aligned`() {
+        val protocol = "/test/raw/1"
+
+        @Suppress("UNCHECKED_CAST")
+        val rawAny = ProtocolBinding.createSimple(protocol) { ch -> CompletableFuture.completedFuture(ch as Stream) } as ProtocolBinding<Any>
+        val rpc = Rpc.RPC.newBuilder()
+            .addPublish(Rpc.Message.newBuilder().setData(ByteString.copyFrom(ByteArray(1000) { it.toByte() })))
+            .build()
+        val frame = ByteArrayOutputStream().also { rpc.writeDelimitedTo(it) }.toByteArray()
+        FakeIngest().use { ingest ->
+            XrayProbe(ingest.address, "jvm-libp2p-test").use { probe ->
+                Hosts(Net.MPLEX, probe, listOf(rawAny), listOf(rawAny)).use { hosts ->
+                    probe.start(hosts.probed.peerId)
+                    assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
+                    hosts.connect()
+                    val stream = hosts.newStream<Stream>(protocol)
+                    fun applied() = ingest.decoded().bytes(protocol, Direction.DIRECTION_OUT).singleOrNull()?.size ?: 0
+
+                    stream.writeAndFlush(frame.copyOfRange(0, 500).toByteBuf())
+                    waitFor { applied() == 500 }
+                    ingest.current!!.close()
+                    waitFor { ingest.sessions.size == 2 }
+                    stream.writeAndFlush(frame.copyOfRange(500, frame.size).toByteBuf())
+                    waitFor { applied() == frame.size }
+
+                    val bytes = ingest.decoded().bytes(protocol, Direction.DIRECTION_OUT).single()
+                    assertThat(Rpc.RPC.parseDelimitedFrom(ByteArrayInputStream(bytes))).isEqualTo(rpc)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `nothing is buffered before the probe attaches`() {
+        val protocol = "/test/reqresp/1"
+        val unreachable = ServerSocket(0).use { "127.0.0.1:${it.localPort}" }
+        XrayProbe(unreachable, "jvm-libp2p-test", XrayProbe.MIN_BUFFERED_BYTES).use { probe ->
+            Hosts(Net.MPLEX, probe, listOf(reqResp(protocol, request = ByteArray(4 shl 20))), listOf(reqResp(protocol))).use { hosts ->
+                probe.start(hosts.probed.peerId)
+                hosts.connect()
+                hosts.newStream<CompletableFuture<ByteArray>>(protocol).get(10, TimeUnit.SECONDS)
+                assertThat(probe.bufferedBytes).isZero()
+                assertThat(probe.dropped).isZero()
+            }
+        }
+    }
+
+    @Test
+    fun `a backend that stops reading is dropped and the buffer stays bounded`() {
+        val protocol = "/test/reqresp/1"
+        val maxBytes = XrayProbe.MIN_BUFFERED_BYTES
+        val requester = ReqResp(ByteArray(1 shl 20) { it.toByte() })
+        FakeIngest(stalledSessions = 1).use { ingest ->
+            XrayProbe(ingest.address, "jvm-libp2p-test", maxBytes, Duration.ofMillis(500)).use { probe ->
+                Hosts(Net.MPLEX, probe, listOf(reqResp(protocol, requester)), listOf(reqResp(protocol))).use { hosts ->
+                    probe.start(hosts.probed.peerId)
+                    assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
+                    hosts.connect()
+
+                    val maxSeen = AtomicLong()
+                    val sampler = thread(isDaemon = true) {
+                        while (!Thread.currentThread().isInterrupted) maxSeen.accumulateAndGet(probe.bufferedBytes, ::maxOf)
+                    }
+                    // keep traffic going until the write watchdog drops the stalled session
+                    val deadline = System.currentTimeMillis() + 30_000
+                    while (ingest.sessions.size < 2 && System.currentTimeMillis() < deadline) {
+                        hosts.newStream<CompletableFuture<ByteArray>>(protocol).get(10, TimeUnit.SECONDS)
+                    }
+                    sampler.interrupt()
+                    sampler.join()
+                    waitFor { ingest.sessions.size == 2 && ingest.sessions[1].any { it.hasSnapshotEnd() } }
+                    assertThat(probe.dropped).isPositive()
+                    assertThat(maxSeen.get()).isPositive().isLessThanOrEqualTo(maxBytes)
+
+                    // capture works again after the resync
+                    requester.request = "after".toByteArray()
+                    hosts.newStream<CompletableFuture<ByteArray>>(protocol).get(10, TimeUnit.SECONDS)
+                    waitFor { ingest.decoded().bytes(protocol, Direction.DIRECTION_OUT).any { it.contentEquals(requester.request) } }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `close stops capturing and frees the buffer`() {
+        val protocol = "/test/reqresp/1"
+        FakeIngest().use { ingest ->
+            XrayProbe(ingest.address, "jvm-libp2p-test").use { probe ->
+                Hosts(Net.MPLEX, probe, listOf(reqResp(protocol, request = ByteArray(1 shl 20))), listOf(reqResp(protocol))).use { hosts ->
+                    probe.start(hosts.probed.peerId)
+                    assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
+                    hosts.connect()
+                    probe.close()
+
+                    hosts.newStream<CompletableFuture<ByteArray>>(protocol).get(10, TimeUnit.SECONDS)
+                    assertThat(probe.bufferedBytes).isZero()
+                    Thread.sleep(500)
+                    assertThat(ingest.sessions).hasSize(1)
+                    assertThat(ingest.applied).noneMatch { it.hasStreamChunk() }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `no sink outlives close, even when close races start`() {
+        fun sinkThreads() = Thread.getAllStackTraces().keys.filter { it.name == "xray-ingest-sink" && it.isAlive }.toSet()
+        val before = sinkThreads()
+        FakeIngest().use { ingest ->
+            repeat(100) { i ->
+                val probe = XrayProbe(ingest.address, "jvm-libp2p-test")
+                val go = CountDownLatch(1)
+                val starter = thread {
+                    go.await()
+                    try {
+                        probe.start(PeerId.random())
+                    } catch (ignored: IllegalStateException) {
+                        // close won
+                    }
+                }
+                go.countDown()
+                // close at different points: before start, while the sink connects, after it attached
+                Thread.sleep(i % 10L)
+                probe.close()
+                starter.join()
+            }
+            assertThat(sinkThreads() - before).isEmpty()
+        }
+    }
+
+    @Test
+    fun `ingest host is resolved on every connect attempt`() {
+        FakeIngest().use { ingest ->
+            XrayProbe("xray.invalid:${ingest.server.localPort}", "jvm-libp2p-test").use { probe ->
+                val attempts = AtomicInteger()
+                probe.resolveAddress = { host, port ->
+                    if (attempts.incrementAndGet() < 3) {
+                        InetSocketAddress.createUnresolved(host, port)
+                    } else {
+                        InetSocketAddress(InetAddress.getLoopbackAddress(), port)
+                    }
+                }
+                probe.start(PeerId.random())
+                assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
+                assertThat(attempts.get()).isEqualTo(3)
+            }
         }
     }
 

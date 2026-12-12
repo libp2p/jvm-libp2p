@@ -25,9 +25,8 @@ import io.netty.channel.ChannelDuplexHandler
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelPromise
 import org.slf4j.LoggerFactory
+import java.net.InetSocketAddress
 import java.time.Duration
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.BlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -48,16 +47,27 @@ import kotlin.concurrent.withLock
  * probe.awaitAttach(Duration.ofSeconds(10)); // optional
  * ```
  *
- * Envelopes are queued in a bounded queue and dropped when it is full, so Netty threads never block.
- * A drop forces a reconnect with a fresh snapshot so the backend metadata stays consistent.
+ * Envelopes are kept in a buffer bounded by [maxBufferedBytes], so Netty threads never block and a slow or
+ * unreachable backend can't take more memory than that. The buffer also keeps recently sent envelopes, so after
+ * a reconnect the probe replays what the backend missed. When the buffer fills up with unsent envelopes, the probe
+ * drops them and sends a fresh snapshot instead.
  *
  * The probe never interferes with the traffic it observes: a failure inside it is logged and the event is passed on.
+ *
+ * @param maxBufferedBytes approximate heap the probe may hold for envelopes, unsent and kept for replay
+ * @param writeTimeout a write to the backend taking longer than this drops the connection and reconnects
  */
 class XrayProbe @JvmOverloads constructor(
     private val ingestAddress: String,
     private val clientName: String,
-    queueCapacity: Int = DEFAULT_QUEUE_CAPACITY
+    private val maxBufferedBytes: Long = DEFAULT_MAX_BUFFERED_BYTES,
+    private val writeTimeout: Duration = DEFAULT_WRITE_TIMEOUT
 ) : AutoCloseable {
+
+    init {
+        require(maxBufferedBytes >= MIN_BUFFERED_BYTES) { "maxBufferedBytes must be at least $MIN_BUFFERED_BYTES" }
+        require(!writeTimeout.isNegative && !writeTimeout.isZero) { "writeTimeout must be positive" }
+    }
 
     private class PeerState(val peerId: PeerId, val upsert: PeerUpsert) {
         var connections = 0
@@ -70,17 +80,41 @@ class XrayProbe @JvmOverloads constructor(
         val streamAliases = mutableSetOf<Long>()
     }
 
+    private class Snapshot(
+        val strings: List<String>,
+        val peers: List<PeerUpsert>,
+        val conns: List<ConnectionUpsert>,
+        val streams: List<StreamUpsert>
+    ) {
+        fun toEnvelopes(): List<Envelope> {
+            val envs = mutableListOf<Envelope>()
+            envs += Envelope.newBuilder().setSnapshotStart(SnapshotStart.getDefaultInstance()).build()
+            strings.forEachIndexed { id, s ->
+                envs += Envelope.newBuilder().setStringDef(StringDef.newBuilder().setId(id).setValue(s)).build()
+            }
+            peers.forEach { envs += Envelope.newBuilder().setPeerUpsert(it).build() }
+            conns.forEach { envs += Envelope.newBuilder().setConnectionUpsert(it).build() }
+            streams.forEach { envs += Envelope.newBuilder().setStreamUpsert(it).build() }
+            envs += Envelope.newBuilder().setSnapshotEnd(SnapshotEnd.getDefaultInstance()).build()
+            return envs
+        }
+    }
+
     private val lock = ReentrantLock()
-    internal val queue: BlockingQueue<Envelope> = ArrayBlockingQueue(queueCapacity)
+    private val pending = lock.newCondition()
     private val droppedCount = AtomicLong()
     private val failureLogged = AtomicBoolean()
 
     @Volatile
-    internal var resyncRequested = false
-        private set
+    private var closed = false
 
     // guarded by lock
+    private val buffer = XrayEnvelopeBuffer(maxBufferedBytes)
     private var nextSeq = 1L
+
+    /** Nothing is buffered until the sink sends the next snapshot: before the first one, and after an overflow. */
+    private var snapshotNeeded = true
+    private var overflowing = false
     private val strings = mutableListOf<String>()
     private val stringIds = mutableMapOf<String, Int>()
     private val peers = mutableMapOf<PeerId, PeerState>()
@@ -89,12 +123,16 @@ class XrayProbe @JvmOverloads constructor(
     private var nextPeerAlias = 0L
     private var nextConnAlias = 0L
     private var nextStreamAlias = 0L
-
-    @Volatile
     private var sink: XrayIngestSink? = null
 
-    /** Number of envelopes dropped because the send queue was full. */
+    /** Resolves the ingest host on every connect attempt. Replaced in tests. */
+    internal var resolveAddress: (String, Int) -> InetSocketAddress = ::InetSocketAddress
+
+    /** Number of envelopes dropped because the buffer was full of unsent envelopes. */
     val dropped: Long get() = droppedCount.get()
+
+    /** Approximate heap held by buffered envelopes. */
+    val bufferedBytes: Long get() = lock.withLock { buffer.bytes }
 
     /** Registers the stream tap and connection handler on the host builder. */
     fun install(builder: Builder) {
@@ -102,7 +140,7 @@ class XrayProbe @JvmOverloads constructor(
         builder.connectionHandlers {
             add(
                 ConnectionHandler {
-                    guarded { onConnection(it) }
+                    if (!closed) guarded { onConnection(it) }
                 }
             )
         }
@@ -110,46 +148,103 @@ class XrayProbe @JvmOverloads constructor(
 
     /** Starts connecting to the ingest backend in the background (reconnecting on failure). */
     fun start(localPeerId: PeerId) {
-        check(sink == null) { "Already started" }
-        sink = XrayIngestSink(this, ingestAddress, localPeerId, clientName).also { it.start() }
+        val newSink = lock.withLock {
+            check(!closed) { "Closed" }
+            check(sink == null) { "Already started" }
+            XrayIngestSink(this, ingestAddress, localPeerId, clientName, writeTimeout).also { sink = it }
+        }
+        newSink.start()
     }
 
     /** Waits until the backend has accepted the probe and received the initial snapshot. */
     fun awaitAttach(timeout: Duration): Boolean =
-        checkNotNull(sink) { "Not started" }.attached.await(timeout.toMillis(), TimeUnit.MILLISECONDS)
+        checkNotNull(lock.withLock { sink }) { "Not started" }.attached.await(timeout.toMillis(), TimeUnit.MILLISECONDS)
 
+    /** Stops capturing, frees the buffered envelopes and stops the sink. */
     override fun close() {
-        sink?.close()
+        val oldSink = lock.withLock {
+            if (closed) return
+            closed = true
+            buffer.clear(nextSeq)
+            peers.clear()
+            conns.clear()
+            streams.clear()
+            pending.signalAll()
+            sink
+        }
+        oldSink?.close()
     }
 
     /**
-     * Clears the pending queue and returns the current state as snapshot envelopes (seq = 0).
-     * Done atomically so that every live envelope queued afterwards applies on top of the snapshot.
+     * Called by the sink after the handshake. Either rewinds the buffer so that the sink replays from
+     * `lastAckedSeq + 1`, returning no envelopes, or returns a full snapshot to send first.
      */
-    internal fun resetAndSnapshot(): List<Envelope> = lock.withLock {
-        queue.clear()
-        resyncRequested = false
-        val envs = mutableListOf<Envelope>()
-        envs += Envelope.newBuilder().setSnapshotStart(SnapshotStart.getDefaultInstance()).build()
-        strings.forEachIndexed { id, s ->
-            envs += Envelope.newBuilder().setStringDef(StringDef.newBuilder().setId(id).setValue(s)).build()
+    internal fun catchUp(lastAckedSeq: Long): List<Envelope> {
+        val snapshot = lock.withLock {
+            if (closed) return emptyList()
+            if (!snapshotNeeded && lastAckedSeq > 0 && buffer.rewind(lastAckedSeq + 1, nextSeq)) return emptyList()
+            snapshotLocked()
         }
-        peers.values.forEach { envs += Envelope.newBuilder().setPeerUpsert(it.upsert).build() }
-        conns.values.forEach { state -> state.upsert?.let { envs += Envelope.newBuilder().setConnectionUpsert(it).build() } }
-        streams.values.forEach { envs += Envelope.newBuilder().setStreamUpsert(it).build() }
-        envs += Envelope.newBuilder().setSnapshotEnd(SnapshotEnd.getDefaultInstance()).build()
-        envs
+        return snapshot.toEnvelopes()
+    }
+
+    /**
+     * Called by the sink: waits up to [timeoutMs] for envelopes to send. Returns a full snapshot instead
+     * when the buffer overflowed.
+     */
+    internal fun nextBatch(timeoutMs: Long, maxBatchBytes: Long): List<Envelope> {
+        val snapshot = lock.withLock {
+            if (closed) return emptyList()
+            if (!snapshotNeeded && !buffer.hasUnsent) pending.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (closed) return emptyList()
+            if (!snapshotNeeded) return buffer.takeUnsent(maxBatchBytes)
+            snapshotLocked()
+        }
+        return snapshot.toEnvelopes()
+    }
+
+    /**
+     * Captures the current state. Every live envelope emitted afterwards applies on top of it,
+     * and nothing emitted before it is useful any more. The envelopes are built outside the lock.
+     */
+    private fun snapshotLocked(): Snapshot {
+        if (overflowing) logger.info("xray probe resynced after dropping ${droppedCount.get()} envelopes in total")
+        snapshotNeeded = false
+        overflowing = false
+        buffer.clear(nextSeq)
+        return Snapshot(
+            strings.toList(),
+            peers.values.map { it.upsert },
+            conns.values.mapNotNull { it.upsert },
+            streams.values.toList()
+        )
     }
 
     private fun emitLocked(env: Envelope.Builder) {
+        if (snapshotNeeded || closed) return
         env.seq = nextSeq++
         env.observedAtNs = nowNs()
-        if (!queue.offer(env.build())) {
-            if (droppedCount.getAndIncrement() == 0L) {
-                logger.warn("xray probe send queue is full, dropping envelopes and resyncing")
-            }
-            resyncRequested = true
+        if (buffer.add(env.build())) {
+            pending.signal()
+        } else {
+            overflowLocked()
         }
+    }
+
+    /**
+     * The sink fell behind by more than the buffer holds. Drops everything and has the sink send a snapshot.
+     * Burns a seq so that a backend which never saw the dropped envelopes can't be replayed onto.
+     */
+    private fun overflowLocked() {
+        droppedCount.incrementAndGet()
+        if (!overflowing) {
+            overflowing = true
+            logger.warn("xray probe buffer is full ($maxBufferedBytes bytes), dropping envelopes and resyncing")
+        }
+        nextSeq++
+        buffer.clear(nextSeq)
+        snapshotNeeded = true
+        pending.signal()
     }
 
     private fun internLocked(s: String): Int =
@@ -162,6 +257,7 @@ class XrayProbe @JvmOverloads constructor(
 
     private fun onConnection(conn: Connection) {
         val isNew = lock.withLock {
+            if (closed) return
             val existing = conns[conn]
             val state = existing ?: ConnState(conn, nextConnAlias++).also { conns[conn] = it }
             completeConnectionLocked(state)
@@ -253,6 +349,7 @@ class XrayProbe @JvmOverloads constructor(
     private fun onStreamNegotiated(stream: Stream, protocol: String): Long {
         val conn = stream.connection
         val (alias, isNewConn) = lock.withLock {
+            if (closed) return -1
             val existing = conns[conn]
             val state = existing ?: ConnState(conn, nextConnAlias++).also { conns[conn] = it }
             completeConnectionLocked(state)
@@ -280,12 +377,16 @@ class XrayProbe @JvmOverloads constructor(
     }
 
     private fun onStreamChunkLocked(alias: Long, direction: Direction, buf: ByteBuf) {
-        if (alias !in streams) return
+        if (snapshotNeeded || closed || alias !in streams) return
         var index = buf.readerIndex()
         val end = buf.writerIndex()
         while (index < end) {
             // a single write can be bigger than the ingest message cap
             val length = minOf(end - index, MAX_CHUNK_DATA)
+            if (!buffer.makeRoom(length + CHUNK_ENVELOPE_COST)) {
+                overflowLocked()
+                return
+            }
             val data = ByteArray(length)
             buf.getBytes(index, data)
             emitLocked(
@@ -339,28 +440,35 @@ class XrayProbe @JvmOverloads constructor(
         private var alias = -1L
 
         override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
-            if (evt is ProtocolNegotiationSucceeded && alias < 0) {
+            if (evt is ProtocolNegotiationSucceeded && alias < 0 && !closed) {
                 guarded { alias = onStreamNegotiated(stream, evt.proto) }
             }
             ctx.fireUserEventTriggered(evt)
         }
 
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-            if (alias >= 0 && msg is ByteBuf) guarded { onStreamChunk(alias, Direction.DIRECTION_IN, msg) }
+            if (alias >= 0 && !closed && msg is ByteBuf) guarded { onStreamChunk(alias, Direction.DIRECTION_IN, msg) }
             ctx.fireChannelRead(msg)
         }
 
         override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
-            if (alias >= 0 && msg is ByteBuf) guarded { onStreamChunk(alias, Direction.DIRECTION_OUT, msg) }
+            if (alias >= 0 && !closed && msg is ByteBuf) guarded { onStreamChunk(alias, Direction.DIRECTION_OUT, msg) }
             ctx.write(msg, promise)
         }
     }
 
     companion object {
-        const val DEFAULT_QUEUE_CAPACITY = 65536
+        const val DEFAULT_MAX_BUFFERED_BYTES = 64L shl 20
+
+        @JvmField
+        val DEFAULT_WRITE_TIMEOUT: Duration = Duration.ofSeconds(10)
 
         /** Largest chunk payload per envelope: well under [XrayWire.MAX_MESSAGE_SIZE] with the envelope fields. */
         internal const val MAX_CHUNK_DATA = 256 shl 10
+
+        /** Upper bound of a chunk envelope's cost on top of its data (fields, tags and [XrayEnvelopeBuffer.ENVELOPE_OVERHEAD]). */
+        private const val CHUNK_ENVELOPE_COST = 64 + XrayEnvelopeBuffer.ENVELOPE_OVERHEAD
+        const val MIN_BUFFERED_BYTES = 4L * MAX_CHUNK_DATA
 
         private val logger = LoggerFactory.getLogger(XrayProbe::class.java)
 
