@@ -20,7 +20,10 @@ object XrayWire {
     const val MAX_MESSAGE_SIZE = 4 shl 20
     const val INGEST_PROTOCOL_VERSION = 3
 
+    /** Refuses messages the backend would reject, which would drop the whole session. */
     fun write(out: OutputStream, type: Int, msg: MessageLite) {
+        val size = msg.serializedSize
+        require(size <= MAX_MESSAGE_SIZE) { "xray message of $size bytes is over the $MAX_MESSAGE_SIZE bytes limit" }
         out.write(type)
         msg.writeDelimitedTo(out)
     }

@@ -68,5 +68,20 @@ class XrayWireTest {
             .isInstanceOf(IOException::class.java)
     }
 
+    @Test
+    fun `refuses to write messages over the cap`() {
+        fun chunk(size: Int) = Envelope.newBuilder()
+            .setStreamChunk(StreamChunk.newBuilder().setData(ByteString.copyFrom(ByteArray(size))))
+            .build()
+        val fits = chunk(XrayWire.MAX_MESSAGE_SIZE - 16)
+        assertThat(fits.serializedSize).isLessThanOrEqualTo(XrayWire.MAX_MESSAGE_SIZE)
+        XrayWire.write(ByteArrayOutputStream(), XrayWire.ENVELOPE, fits)
+
+        val out = ByteArrayOutputStream()
+        assertThatThrownBy { XrayWire.write(out, XrayWire.ENVELOPE, chunk(XrayWire.MAX_MESSAGE_SIZE)) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        assertThat(out.size()).isZero()
+    }
+
     private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
 }
