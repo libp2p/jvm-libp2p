@@ -30,6 +30,22 @@ internal class XrayIngestSink(
     private val writeTimeout: Duration
 ) : Thread("xray-ingest-sink") {
 
+    /** Logs at warn at most once per [WARN_INTERVAL_NS], at debug otherwise. */
+    private class RateLimitedLog {
+        @Volatile
+        private var lastWarnNs = 0L
+
+        fun warn(message: String, e: Throwable?) {
+            val now = System.nanoTime()
+            if (lastWarnNs == 0L || now - lastWarnNs > WARN_INTERVAL_NS) {
+                lastWarnNs = now
+                logger.warn(message, e)
+            } else {
+                logger.debug(message, e)
+            }
+        }
+    }
+
     /** The write progress of one session; the watchdog only ever closes that session's socket. */
     private class WriteProgress(val socket: Socket) {
         /** System.nanoTime() of the last progress of the current write, 0 when not writing. */
@@ -50,8 +66,9 @@ internal class XrayIngestSink(
     @Volatile
     private var progress: WriteProgress? = null
 
-    // sink thread only
-    private var lastWarnNs = 0L
+    private val sessionFailureLog = RateLimitedLog()
+    private val oversizedLog = RateLimitedLog()
+    private val watchdogFailureLog = RateLimitedLog()
 
     init {
         isDaemon = true
@@ -69,11 +86,11 @@ internal class XrayIngestSink(
                     if (!closed) logger.debug("xray ingest connection to $host:$port failed: $e")
                 } catch (e: InterruptedException) {
                     break
-                } catch (e: Exception) {
-                    // a probe bug must not end the sink: the probe would overflow and never resync
+                } catch (e: Throwable) {
+                    // nothing may end the sink: the probe would overflow and never resync
                     if (!closed) {
-                        warn("xray ingest session failed, resyncing", e)
-                        probe.resync()
+                        sessionFailureLog.warn("xray ingest session failed, resyncing", e)
+                        probe.resync(0)
                     }
                 }
                 if (!closed) {
@@ -109,10 +126,13 @@ internal class XrayIngestSink(
             .setBootId(UnsafeByteOperations.unsafeWrap(bootId))
             .setStartedAtNs(startedAtNs)
             .build()
-        sessionProgress.sinceNs = System.nanoTime()
-        XrayWire.write(out, XrayWire.CLIENT_HELLO, hello)
-        out.flush()
-        sessionProgress.sinceNs = 0
+        try {
+            sessionProgress.sinceNs = System.nanoTime()
+            XrayWire.write(out, XrayWire.CLIENT_HELLO, hello)
+            out.flush()
+        } finally {
+            sessionProgress.sinceNs = 0
+        }
         val input = BufferedInputStream(s.getInputStream())
         val serverHello = XrayWire.read(input, XrayWire.SERVER_HELLO, ServerHello.parser())
         if (serverHello.protocolVersion != XrayWire.INGEST_PROTOCOL_VERSION) {
@@ -145,13 +165,15 @@ internal class XrayIngestSink(
      */
     private fun write(out: BufferedOutputStream, progress: WriteProgress, envs: List<Envelope>) {
         try {
-            for (env in envs) {
+            for ((i, env) in envs.withIndex()) {
                 if (env.serializedSize > XrayWire.MAX_MESSAGE_SIZE) {
-                    warn("xray envelope of ${env.serializedSize} bytes is over the ingest cap, dropping it", null)
+                    oversizedLog.warn("xray envelope of ${env.serializedSize} bytes is over the ingest cap, dropping it", null)
                     if (env.seq != 0L) {
-                        probe.resync()
+                        // drops it and the rest of the batch, which is useless without it
+                        probe.resync(envs.size - i)
                         break
                     }
+                    probe.countDropped(1)
                     continue
                 }
                 progress.sinceNs = System.nanoTime()
@@ -177,11 +199,16 @@ internal class XrayIngestSink(
             } catch (e: InterruptedException) {
                 return
             }
-            val current = progress ?: continue
-            val since = current.sinceNs
-            if (since != 0L && System.nanoTime() - since > timeoutNs) {
-                logger.debug("xray ingest write made no progress for $writeTimeout, reconnecting")
-                current.socket.close()
+            try {
+                val current = progress ?: continue
+                val since = current.sinceNs
+                if (since != 0L && System.nanoTime() - since > timeoutNs) {
+                    logger.debug("xray ingest write made no progress for $writeTimeout, reconnecting")
+                    current.socket.close()
+                }
+            } catch (e: Throwable) {
+                // the write deadline must outlive any failure
+                watchdogFailureLog.warn("xray ingest write watchdog failed", e)
             }
         }
     }
@@ -204,17 +231,6 @@ internal class XrayIngestSink(
             }
         }, "xray-ingest-close-watcher").apply { isDaemon = true }.start()
         return gone
-    }
-
-    /** Logs at warn at most once per [WARN_INTERVAL_NS], at debug otherwise. */
-    private fun warn(message: String, e: Throwable?) {
-        val now = System.nanoTime()
-        if (lastWarnNs == 0L || now - lastWarnNs > WARN_INTERVAL_NS) {
-            lastWarnNs = now
-            logger.warn(message, e)
-        } else {
-            logger.debug(message, e)
-        }
     }
 
     /** Stops the sink and waits for its thread to finish. */

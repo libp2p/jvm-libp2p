@@ -102,24 +102,26 @@ class XrayProbeTest {
         @Volatile
         var current: Socket? = null
 
-        init {
-            Thread {
-                while (!server.isClosed) {
-                    val s = try {
-                        server.accept()
-                    } catch (ignored: IOException) {
-                        return@Thread
-                    }
-                    if (refusing) {
-                        s.close()
-                        continue
-                    }
-                    current = s
-                    sockets += s
-                    val stall = synchronized(lock) { hellos.size < stalledSessions }
-                    handlers += Thread { serve(s, stall) }.apply { isDaemon = true }.also { it.start() }
+        private val acceptor = Thread {
+            while (!server.isClosed) {
+                val s = try {
+                    server.accept()
+                } catch (ignored: IOException) {
+                    return@Thread
                 }
-            }.apply { isDaemon = true }.start()
+                if (refusing) {
+                    s.close()
+                    continue
+                }
+                current = s
+                sockets += s
+                val stall = synchronized(lock) { hellos.size < stalledSessions }
+                handlers += Thread { serve(s, stall) }.apply { isDaemon = true }.also { it.start() }
+            }
+        }.apply { isDaemon = true }
+
+        init {
+            acceptor.start()
         }
 
         private fun serve(s: Socket, stall: Boolean) {
@@ -194,6 +196,8 @@ class XrayProbeTest {
 
         override fun close() {
             server.close()
+            // after this no socket or handler can be added
+            acceptor.join(5000)
             sockets.forEach { it.close() }
             handlers.forEach { it.interrupt() }
             handlers.forEach { it.join(5000) }
@@ -800,12 +804,15 @@ class XrayProbeTest {
     }
 
     @Test
-    fun `the sink survives an unexpected exception`() {
+    fun `the sink survives unexpected exceptions and errors`() {
         FakeIngest().use { ingest ->
             XrayProbe(ingest.address, "jvm-libp2p-test").use { probe ->
                 val attempts = AtomicInteger()
                 probe.resolveAddress = { host, port ->
-                    if (attempts.incrementAndGet() == 1) throw IllegalStateException("boom")
+                    when (attempts.incrementAndGet()) {
+                        1 -> throw IllegalStateException("boom")
+                        2 -> throw AssertionError("boom")
+                    }
                     InetSocketAddress(host, port)
                 }
                 probe.start(PeerId.random())
@@ -822,8 +829,12 @@ class XrayProbeTest {
                 assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
                 val tapper = Tapper(probe)
                 val conn = mockConnection()
-                // its StringDef is over the ingest cap
+                // its StringDef is over the ingest cap (multistream caps protocol IDs at about 1 KiB, so only a bug could do this)
                 tapper.tap(conn, "/" + "x".repeat(XrayWire.MAX_MESSAGE_SIZE))
+                // the resync snapshot follows the initial one in the same session
+                waitFor { ingest.sessions.single().count { it.hasSnapshotEnd() } == 2 }
+                // the StringDef dropped by the sink, the StreamUpsert behind it, and the StringDef skipped in the snapshot
+                assertThat(probe.dropped).isEqualTo(3)
                 tapper.tap(conn, "/test/after/1").writeInbound("after".toByteArray().toByteBuf())
 
                 waitFor { ingest.decoded().bytes("/test/after/1", Direction.DIRECTION_IN).singleOrNull()?.contentEquals("after".toByteArray()) == true }

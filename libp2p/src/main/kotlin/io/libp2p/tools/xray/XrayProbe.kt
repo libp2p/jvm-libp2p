@@ -254,10 +254,17 @@ class XrayProbe @JvmOverloads constructor(
     }
 
     /**
-     * Called by the sink when it had to drop an envelope it could not send: the rest is useless without it.
+     * Called by the sink when it had to drop envelopes it could not send ([sinkDropped] of them):
+     * the rest is useless without them.
      */
-    internal fun resync() = lock.withLock {
+    internal fun resync(sinkDropped: Int) = lock.withLock {
+        droppedCount.addAndGet(sinkDropped.toLong())
         if (!closed && !snapshotNeeded) dropAllLocked(0)
+    }
+
+    /** Called by the sink when it had to skip snapshot envelopes it could not send. */
+    internal fun countDropped(count: Int) {
+        droppedCount.addAndGet(count.toLong())
     }
 
     /**
