@@ -90,9 +90,13 @@ class XrayProbe @JvmOverloads constructor(
         val strings: List<String>,
         val peers: List<PeerUpsert>,
         val conns: List<ConnectionUpsert>,
-        val streams: List<StreamUpsert>
+        val streams: List<StreamUpsert>,
+        /** Total dropped so far if this snapshot follows dropped envelopes, else null. */
+        val resyncAfterDropped: Long?
     ) {
         fun toEnvelopes(): List<Envelope> {
+            // logged here, on the sink thread outside the lock: a slow appender must not stall the event loops
+            resyncAfterDropped?.let { logger.warn("xray probe dropped envelopes ($it in total) and resynced with a snapshot") }
             val envs = mutableListOf<Envelope>()
             envs += Envelope.newBuilder().setSnapshotStart(SnapshotStart.getDefaultInstance()).build()
             strings.forEachIndexed { id, s ->
@@ -217,7 +221,7 @@ class XrayProbe @JvmOverloads constructor(
      * and nothing emitted before it is useful any more. The envelopes are built outside the lock.
      */
     private fun snapshotLocked(): Snapshot {
-        if (dropping) logger.info("xray probe resynced after dropping ${droppedCount.get()} envelopes in total")
+        val resyncAfterDropped = if (dropping) droppedCount.get() else null
         snapshotNeeded = false
         dropping = false
         buffer.clear(nextSeq)
@@ -225,7 +229,8 @@ class XrayProbe @JvmOverloads constructor(
             strings.toList(),
             peers.values.map { it.upsert },
             conns.values.mapNotNull { it.upsert },
-            streams.values.toList()
+            streams.values.toList(),
+            resyncAfterDropped
         )
     }
 
@@ -249,22 +254,12 @@ class XrayProbe @JvmOverloads constructor(
      * Drops them with everything unsent and has the sink send a snapshot.
      */
     private fun overflowLocked(notEmitted: Int) {
-        if (!dropping) logger.warn("xray probe buffer is full ($maxBufferedBytes bytes), dropping envelopes and resyncing")
         dropAllLocked(notEmitted)
     }
 
-    /**
-     * Called by the sink when it had to drop envelopes it could not send ([sinkDropped] of them):
-     * the rest is useless without them.
-     */
-    internal fun resync(sinkDropped: Int) = lock.withLock {
-        droppedCount.addAndGet(sinkDropped.toLong())
+    /** Called by the sink when a session failed unexpectedly: the next one starts from a snapshot. */
+    internal fun resync() = lock.withLock {
         if (!closed && !snapshotNeeded) dropAllLocked(0)
-    }
-
-    /** Called by the sink when it had to skip snapshot envelopes it could not send. */
-    internal fun countDropped(count: Int) {
-        droppedCount.addAndGet(count.toLong())
     }
 
     /**
@@ -319,9 +314,9 @@ class XrayProbe @JvmOverloads constructor(
             muxerName = conn.muxerSession().javaClass.simpleName
             remoteAddr = conn.remoteAddress().toString()
             localAddr = conn.localAddress().toString()
-        } catch (e: Exception) {
-            // not set up yet (a lateinit session): stays pending until the connection handler runs
-            logger.trace("xray probe: connection not set up yet", e)
+        } catch (ignored: Exception) {
+            // not set up yet (a lateinit session): stays pending until the connection handler runs.
+            // Expected, and not logged: this runs on an event loop under the probe lock.
             return
         }
         val peerId = secureSession.remoteId

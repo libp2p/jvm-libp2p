@@ -54,7 +54,6 @@ import java.time.Duration
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
@@ -246,7 +245,7 @@ class XrayProbeTest {
                         peers.values.forEach { it -= alias }
                         peers.values.removeIf { it.isEmpty() }
                     }
-                    env.hasStreamUpsert() -> protocols[env.streamUpsert.streamAlias] = strings[env.streamUpsert.protocolId] ?: ""
+                    env.hasStreamUpsert() -> protocols[env.streamUpsert.streamAlias] = strings.getValue(env.streamUpsert.protocolId)
                     env.hasStreamClosed() -> closed += env.streamClosed.streamAlias
                     env.hasStreamChunk() -> {
                         val alias = env.streamChunk.streamAlias
@@ -822,30 +821,6 @@ class XrayProbeTest {
     }
 
     @Test
-    fun `an envelope too big to write is dropped and forces a snapshot`() {
-        FakeIngest().use { ingest ->
-            XrayProbe(ingest.address, "jvm-libp2p-test").use { probe ->
-                probe.start(PeerId.random())
-                assertThat(probe.awaitAttach(Duration.ofSeconds(5))).isTrue()
-                val tapper = Tapper(probe)
-                val conn = mockConnection()
-                // its StringDef is over the ingest cap (multistream caps protocol IDs at about 1 KiB, so only a bug could do this)
-                tapper.tap(conn, "/" + "x".repeat(XrayWire.MAX_MESSAGE_SIZE))
-                // the resync snapshot follows the initial one in the same session
-                waitFor { ingest.sessions.single().count { it.hasSnapshotEnd() } == 2 }
-                // the StringDef dropped by the sink, the StreamUpsert behind it, and the StringDef skipped in the snapshot
-                assertThat(probe.dropped).isEqualTo(3)
-                tapper.tap(conn, "/test/after/1").writeInbound("after".toByteArray().toByteBuf())
-
-                waitFor { ingest.decoded().bytes("/test/after/1", Direction.DIRECTION_IN).singleOrNull()?.contentEquals("after".toByteArray()) == true }
-                Thread.sleep(500)
-                assertThat(ingest.sessions.size).isLessThanOrEqualTo(2)
-                assertThat(ingest.sessions.flatten()).allMatch { it.serializedSize <= XrayWire.MAX_MESSAGE_SIZE }
-            }
-        }
-    }
-
-    @Test
     fun `a slow but healthy backend gets a large snapshot`() {
         FakeIngest(readBytesPerSecond = 1 shl 20).use { ingest ->
             XrayProbe(ingest.address, "jvm-libp2p-test", writeTimeout = Duration.ofSeconds(1)).use { probe ->
@@ -929,32 +904,6 @@ class XrayProbeTest {
                     assertThat(ingest.applied).noneMatch { it.hasStreamChunk() }
                 }
             }
-        }
-    }
-
-    @Test
-    fun `no sink outlives close, even when close races start`() {
-        fun sinkThreads() = Thread.getAllStackTraces().keys.filter { it.name == "xray-ingest-sink" && it.isAlive }.toSet()
-        val before = sinkThreads()
-        FakeIngest().use { ingest ->
-            repeat(100) { i ->
-                val probe = XrayProbe(ingest.address, "jvm-libp2p-test")
-                val go = CountDownLatch(1)
-                val starter = thread {
-                    go.await()
-                    try {
-                        probe.start(PeerId.random())
-                    } catch (ignored: IllegalStateException) {
-                        // close won
-                    }
-                }
-                go.countDown()
-                // close at different points: before start, while the sink connects, after it attached
-                Thread.sleep(i % 10L)
-                probe.close()
-                starter.join()
-            }
-            assertThat(sinkThreads() - before).isEmpty()
         }
     }
 

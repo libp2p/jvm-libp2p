@@ -67,7 +67,6 @@ internal class XrayIngestSink(
     private var progress: WriteProgress? = null
 
     private val sessionFailureLog = RateLimitedLog()
-    private val oversizedLog = RateLimitedLog()
     private val watchdogFailureLog = RateLimitedLog()
 
     init {
@@ -90,7 +89,7 @@ internal class XrayIngestSink(
                     // nothing may end the sink: the probe would overflow and never resync
                     if (!closed) {
                         sessionFailureLog.warn("xray ingest session failed, resyncing", e)
-                        probe.resync(0)
+                        probe.resync()
                     }
                 }
                 if (!closed) {
@@ -159,23 +158,10 @@ internal class XrayIngestSink(
     /**
      * Writes and flushes [envs]. The write deadline applies to progress: it restarts with every envelope,
      * so a large snapshot over a slow but healthy link is not cut off.
-     *
-     * An envelope over the ingest cap would make the backend drop the session, and would be replayed again
-     * on every reconnect, so it is dropped. A dropped live envelope leaves a gap, so the probe resyncs.
      */
     private fun write(out: BufferedOutputStream, progress: WriteProgress, envs: List<Envelope>) {
         try {
-            for ((i, env) in envs.withIndex()) {
-                if (env.serializedSize > XrayWire.MAX_MESSAGE_SIZE) {
-                    oversizedLog.warn("xray envelope of ${env.serializedSize} bytes is over the ingest cap, dropping it", null)
-                    if (env.seq != 0L) {
-                        // drops it and the rest of the batch, which is useless without it
-                        probe.resync(envs.size - i)
-                        break
-                    }
-                    probe.countDropped(1)
-                    continue
-                }
+            for (env in envs) {
                 progress.sinceNs = System.nanoTime()
                 XrayWire.write(out, XrayWire.ENVELOPE, env)
             }
