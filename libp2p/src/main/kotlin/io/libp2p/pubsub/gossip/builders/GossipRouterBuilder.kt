@@ -30,7 +30,7 @@ open class GossipRouterBuilder(
     var messageFactory: PubsubMessageFactory = { DefaultPubsubMessage(it) },
     var messageValidator: PubsubRouterMessageValidator = NOP_ROUTER_VALIDATOR,
 
-    var subscriptionTopicSubscriptionFilter: TopicSubscriptionFilter = TopicSubscriptionFilter.AllowAllTopicSubscriptionFilter(),
+    var subscriptionTopicSubscriptionFilter: TopicSubscriptionFilter = defaultTopicSubscriptionFilter(),
 
     var scoreFactory: GossipScoreFactory =
         { scoreParams1, scheduledAsyncRxecutor, currentTimeSupplier1, eventsSubscriber ->

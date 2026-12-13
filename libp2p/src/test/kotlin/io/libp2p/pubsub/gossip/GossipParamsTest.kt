@@ -47,6 +47,53 @@ class GossipParamsTest {
     }
 
     @Test
+    fun `maxAcceptedPruneBackoff defaults to an hour, or to pruneBackoff where that is longer`() {
+        assertEquals(Duration.ofHours(1), GossipParams().maxAcceptedPruneBackoff)
+        assertEquals(Duration.ofHours(1), GossipParams.builder().build().maxAcceptedPruneBackoff)
+        assertEquals(
+            Duration.ofHours(2),
+            GossipParams(pruneBackoff = Duration.ofHours(2)).maxAcceptedPruneBackoff
+        )
+        assertEquals(
+            Duration.ofHours(2),
+            GossipParams.builder().pruneBackoff(Duration.ofHours(2)).build().maxAcceptedPruneBackoff
+        )
+    }
+
+    @Test
+    fun `explicit maxAcceptedPruneBackoff wins regardless of setter order`() {
+        assertEquals(
+            Duration.ofHours(3),
+            GossipParams.builder().maxAcceptedPruneBackoff(Duration.ofHours(3)).pruneBackoff(Duration.ofHours(2)).build().maxAcceptedPruneBackoff
+        )
+        assertEquals(
+            Duration.ofHours(3),
+            GossipParams.builder().pruneBackoff(Duration.ofHours(2)).maxAcceptedPruneBackoff(Duration.ofHours(3)).build().maxAcceptedPruneBackoff
+        )
+    }
+
+    @Test
+    fun `maxAcceptedPruneBackoff below pruneBackoff is rejected`() {
+        val exception = assertThrows<IllegalArgumentException> {
+            GossipParams.builder()
+                .pruneBackoff(Duration.ofMinutes(10))
+                .maxAcceptedPruneBackoff(Duration.ofMinutes(1))
+                .build()
+        }
+        assertEquals("maxAcceptedPruneBackoff should be >= pruneBackoff", exception.message)
+    }
+
+    @Test
+    fun `a maxAcceptedPruneBackoff too large to convert to milliseconds is rejected`() {
+        val exception = assertThrows<IllegalArgumentException> {
+            GossipParams.builder()
+                .maxAcceptedPruneBackoff(Duration.ofSeconds(Long.MAX_VALUE))
+                .build()
+        }
+        assertEquals("maxAcceptedPruneBackoff is too large to convert to milliseconds", exception.message)
+    }
+
+    @Test
     fun `test valid gossip param all zero`() {
         GossipParams.builder()
             .D(0)

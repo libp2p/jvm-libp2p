@@ -36,7 +36,8 @@ open class EchoProtocol : ProtocolHandler<EchoController>(Long.MAX_VALUE, Long.M
 
     open inner class EchoResponder : ProtocolMessageHandler<ByteBuf>, EchoController {
         override fun onMessage(stream: Stream, msg: ByteBuf) {
-            stream.writeAndFlush(msg.retain())
+            // Echo a copy, so it doesn't matter whether the write completes before or after we return
+            stream.writeAndFlush(msg.copy())
         }
 
         override fun echo(message: String): Nothing {

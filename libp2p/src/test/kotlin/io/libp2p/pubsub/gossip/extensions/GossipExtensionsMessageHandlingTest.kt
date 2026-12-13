@@ -220,6 +220,26 @@ class GossipExtensionsMessageHandlingTest : GossipTestsBase() {
         assertThat(test.gossipRouter.score.score(offendingPeer)).isLessThan(initialScore)
     }
 
+    @Test
+    fun `control extensions state is released when the peer disconnects`() {
+        val test = TwoRoutersTest(
+            protocol = PubsubProtocol.Gossip_V_1_3
+        )
+        val peerId = test.router2.peerId
+        val extensionsState = test.gossipRouter.gossipExtensionsState
+
+        test.mockRouter.sendToSingle(rpcMessageWithControlExtensions)
+        assertThat(extensionsState.hasReceivedControlExtensionsFrom(peerId)).isTrue()
+        assertThat(extensionsState.hasSentControlExtensionsTo(peerId)).isTrue()
+
+        test.gossipRouter.runOnEventThread { test.connection.conn1.ch1.close() }
+
+        // Both flags are keyed by peer id, so leaving them set would cost the peer its negotiation
+        // on reconnect: no advertisement from us, and a misbehaviour penalty for its own first one.
+        assertThat(extensionsState.hasReceivedControlExtensionsFrom(peerId)).isFalse()
+        assertThat(extensionsState.hasSentControlExtensionsTo(peerId)).isFalse()
+    }
+
     companion object {
         @JvmStatic
         fun protocolVersionsWithExtensionSupport() = listOf(

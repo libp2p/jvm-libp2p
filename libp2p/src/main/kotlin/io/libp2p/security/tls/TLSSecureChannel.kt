@@ -293,6 +293,9 @@ fun getContentVerifier(bcX509Cert: X509CertificateHolder): ContentVerifierProvid
  */
 data class TlsPeerIdentity(val peerId: PeerId, val pubKey: PubKey)
 
+/** Thrown by [verifyAndExtractIdentity] when the peer's certificate is not acceptable. */
+class InvalidTlsCertificateException(message: String) : IllegalStateException(message)
+
 /**
  * Validate a peer's libp2p TLS certificate (chain of exactly one self-signed cert) and
  * return the libp2p identity (peer id + libp2p host public key) carried in its extension.
@@ -305,7 +308,7 @@ data class TlsPeerIdentity(val peerId: PeerId, val pubKey: PubKey)
  */
 fun verifyAndExtractIdentity(chain: Array<Certificate>): TlsPeerIdentity {
     if (chain.size != 1) {
-        throw java.lang.IllegalStateException("Cert chain must have exactly 1 element!")
+        throw InvalidTlsCertificateException("Cert chain must have exactly 1 element!")
     }
     val cert = chain.get(0)
     // peerid is in the certificate extension
@@ -315,7 +318,7 @@ fun verifyAndExtractIdentity(chain: Array<Certificate>): TlsPeerIdentity {
     val libp2pOid = ASN1ObjectIdentifier("1.3.6.1.4.1.53594.1.1")
     val extension = bcX509Cert.extensions.getExtension(libp2pOid)
     if (extension == null) {
-        throw IllegalStateException("Certificate extension not present!")
+        throw InvalidTlsCertificateException("Certificate extension not present!")
     }
     val input = ASN1InputStream(extension.extnValue.encoded)
     val wrapper = input.readObject() as DEROctetString
@@ -326,18 +329,18 @@ fun verifyAndExtractIdentity(chain: Array<Certificate>): TlsPeerIdentity {
 
     val pubKeyAsn1 = bcCert.subjectPublicKeyInfo.encoded
     if (!pubKey.verify(certificatePrefix.plus(pubKeyAsn1), signature)) {
-        throw IllegalStateException("Invalid signature on TLS certificate extension!")
+        throw InvalidTlsCertificateException("Invalid signature on TLS certificate extension!")
     }
 
     if (!bcX509Cert.isSignatureValid(getContentVerifier(bcX509Cert))) {
-        throw IllegalStateException("TLS certificate has invalid signature!")
+        throw InvalidTlsCertificateException("TLS certificate has invalid signature!")
     }
     val now = Date()
     if (bcCert.endDate.date.before(now)) {
-        throw IllegalStateException("TLS certificate has expired!")
+        throw InvalidTlsCertificateException("TLS certificate has expired!")
     }
     if (bcCert.startDate.date.after(now)) {
-        throw IllegalStateException("TLS certificate is not valid yet!")
+        throw InvalidTlsCertificateException("TLS certificate is not valid yet!")
     }
     return TlsPeerIdentity(PeerId.fromPubKey(pubKey), pubKey)
 }
