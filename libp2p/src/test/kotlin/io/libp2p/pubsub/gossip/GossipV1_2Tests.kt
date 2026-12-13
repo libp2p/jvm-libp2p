@@ -100,6 +100,7 @@ class GossipV1_2Tests : GossipTestsBase() {
         val iDontWantPeerId = test.routers[1].peerId
 
         val msg = newMessage("topic1", 0L, "Hello".toByteArray())
+        val otherMsg = newMessage("topic1", 1L, "World".toByteArray())
 
         // sending IDONTWANT
         iDontWantPeer.sendToSingle(
@@ -113,16 +114,21 @@ class GossipV1_2Tests : GossipTestsBase() {
         test.fuzz.timeController.addTime(100.millis)
 
         publisher.sendToSingle(
-            Rpc.RPC.newBuilder().addPublish(msg.protobufMessage).build()
+            Rpc.RPC.newBuilder().addPublish(msg.protobufMessage).addPublish(otherMsg.protobufMessage).build()
         )
 
         test.fuzz.timeController.addTime(100.millis)
 
-        // asking for the same message via IWANT
+        // otherMsg has been forwarded through the mesh, only IWANT responses matter from now on
+        iDontWantPeer.inboundMessages.clear()
+
+        // asking for both messages via IWANT
         iDontWantPeer.sendToSingle(
             Rpc.RPC.newBuilder().setControl(
                 Rpc.ControlMessage.newBuilder().addIwant(
-                    Rpc.ControlIWant.newBuilder().addMessageIDs(msg.messageId.toProtobuf())
+                    Rpc.ControlIWant.newBuilder()
+                        .addMessageIDs(msg.messageId.toProtobuf())
+                        .addMessageIDs(otherMsg.messageId.toProtobuf())
                 )
             ).build()
         )
@@ -131,8 +137,8 @@ class GossipV1_2Tests : GossipTestsBase() {
 
         val receivedMessages = iDontWantPeer.inboundMessages.flatMap { it.publishList }
 
-        // message shouldn't have been received and no retransmission should have been counted
-        assertThat(receivedMessages).isEmpty()
+        // only the message without IDONTWANT should have been sent and no retransmission should have been counted for the other one
+        assertThat(receivedMessages).containsExactly(otherMsg.protobufMessage)
         assertThat(test.gossipRouter.mCache.getMessageForPeer(iDontWantPeerId, msg.messageId)?.sentCount).isEqualTo(0)
     }
 
