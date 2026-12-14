@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import pubsub.pb.Rpc
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
@@ -289,14 +290,20 @@ class GossipV1_1Tests : GossipTestsBase() {
         //
         // The heartbeat-driven mesh maintenance paths correctly filter by isBackOff;
         // the subscribe() path historically did not.
+        //
+        // The PRUNE lands while we are still subscribed, which is the only way a peer PRUNEs us in
+        // practice, and is also required for us to record it at all: handlePrune ignores topics we
+        // have not joined. The entry then has to outlive the unsubscribe for subscribe() to have
+        // something to honour.
         val test = TwoRoutersTest()
 
         test.mockRouter.subscribe("topic1")
+        test.gossipRouter.subscribe("topic1")
 
-        // Let the mock peer's subscription propagate so it appears in topicPeers.
-        test.fuzz.timeController.addTime(1.seconds)
+        // Let the mock peer's subscription propagate and the mesh settle.
+        test.fuzz.timeController.addTime(2.seconds)
 
-        // Mock peer pre-emptively PRUNEs us with a 30-second backoff before we subscribe.
+        // Mock peer PRUNEs us with a 30-second backoff.
         val pruneMsg = Rpc.RPC.newBuilder().setControl(
             Rpc.ControlMessage.newBuilder().addPrune(
                 Rpc.ControlPrune.newBuilder()
@@ -306,10 +313,13 @@ class GossipV1_1Tests : GossipTestsBase() {
         ).build()
         test.mockRouter.sendToSingle(pruneMsg)
         test.fuzz.timeController.addTime(100.millis)
+
+        // Subnet rotation: we drop the topic and pick it up again shortly after.
+        test.gossipRouter.unsubscribe("topic1")
+        test.fuzz.timeController.addTime(100.millis)
         test.mockRouter.inboundMessages.clear()
 
-        // Now subscribe locally — this is the path that historically grafted without
-        // checking backoff.
+        // Re-subscribe — this is the path that historically grafted without checking backoff.
         test.gossipRouter.subscribe("topic1")
         test.fuzz.timeController.addTime(15.seconds)
 
@@ -411,10 +421,13 @@ class GossipV1_1Tests : GossipTestsBase() {
     @Test
     fun testSubscribeRespectsBackoffSlack() {
         // subscribe() seeds the mesh directly; it must honour the slack window as well.
+        // As in testSubscribeRespectsBackoff, the PRUNE arrives while we still hold the topic and
+        // the entry has to survive the unsubscribe.
         val test = TwoRoutersTest()
 
         test.mockRouter.subscribe("topic1")
-        test.fuzz.timeController.addTime(1.seconds)
+        test.gossipRouter.subscribe("topic1")
+        test.fuzz.timeController.addTime(2.seconds)
 
         val pruneMsg = Rpc.RPC.newBuilder().setControl(
             Rpc.ControlMessage.newBuilder().addPrune(
@@ -425,6 +438,7 @@ class GossipV1_1Tests : GossipTestsBase() {
         ).build()
         test.mockRouter.sendToSingle(pruneMsg)
         test.fuzz.timeController.addTime(100.millis)
+        test.gossipRouter.unsubscribe("topic1")
 
         // Land exactly on backoff expiry, then subscribe.
         test.fuzz.timeController.addTime(30.seconds)
@@ -502,6 +516,60 @@ class GossipV1_1Tests : GossipTestsBase() {
         val origPenalty = peerScores1.behaviorPenalty
         test.fuzz.timeController.addTime(test.scoreParams.peerScoreParams.decayInterval * 2)
         assertTrue(peerScores1.behaviorPenalty < origPenalty)
+    }
+
+    @Test
+    fun testGraftFloodExtraPenaltyOnlyWithinThreshold() {
+        val peerScoreParams = GossipPeerScoreParams(behaviourPenaltyDecay = 1.0)
+        val test = TwoRoutersTest(scoreParams = GossipScoreParams(peerScoreParams = peerScoreParams))
+        val params = test.gossipRouter.params
+
+        test.mockRouter.subscribe("topic1")
+        test.gossipRouter.subscribe("topic1")
+
+        // 2 heartbeats - the topic should be GRAFTed
+        test.fuzz.timeController.addTime(2.seconds)
+        test.mockRouter.waitForMessage { it.hasControl() && it.control.graftCount > 0 }
+        test.mockRouter.inboundMessages.clear()
+
+        val pruneMsg = Rpc.RPC.newBuilder().setControl(
+            Rpc.ControlMessage.newBuilder().addPrune(
+                Rpc.ControlPrune.newBuilder()
+                    .setTopicID("topic1")
+                    .setBackoff(params.pruneBackoff.seconds)
+            )
+        ).build()
+        test.mockRouter.sendToSingle(pruneMsg)
+        test.fuzz.timeController.addTime(1.seconds)
+
+        val graftMsg = Rpc.RPC.newBuilder().setControl(
+            Rpc.ControlMessage.newBuilder().addGraft(
+                Rpc.ControlGraft.newBuilder().setTopicID("topic1")
+            )
+        ).build()
+
+        val peerScores = test.gossipRouter.score.testPeerScores.values.first()
+        assertEquals(0.0, peerScores.behaviorPenalty)
+
+        // sends a GRAFT [wait] after the previous send (or after the PRUNE for the first one)
+        fun graftAfter(wait: Duration) {
+            test.fuzz.timeController.addTime(wait - 1.seconds)
+            test.mockRouter.sendToSingle(graftMsg)
+            test.fuzz.timeController.addTime(1.seconds)
+        }
+
+        // just inside graftFloodThreshold of the PRUNE: backoff and flood penalties
+        graftAfter(params.graftFloodThreshold - 1.seconds)
+        assertEquals(2.0, peerScores.behaviorPenalty)
+
+        // the GRAFT above refreshed the backoff, so this one is past graftFloodThreshold of the
+        // PRUNE but within graftFloodThreshold of the refresh: backoff and flood penalties
+        graftAfter(params.graftFloodThreshold - 1.seconds)
+        assertEquals(4.0, peerScores.behaviorPenalty)
+
+        // exactly graftFloodThreshold after the refresh: backoff penalty only
+        graftAfter(params.graftFloodThreshold)
+        assertEquals(5.0, peerScores.behaviorPenalty)
     }
 
     @Test

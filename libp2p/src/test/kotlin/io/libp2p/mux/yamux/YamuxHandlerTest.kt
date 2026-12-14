@@ -1,11 +1,14 @@
 package io.libp2p.mux.yamux
 
+import io.libp2p.core.ConnectionClosedException
 import io.libp2p.core.Libp2pException
 import io.libp2p.core.StreamHandler
 import io.libp2p.core.multistream.MultistreamProtocolV1
 import io.libp2p.etc.types.fromHex
 import io.libp2p.etc.types.toHex
+import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.mux.AckBacklogLimitExceededMuxerException
+import io.libp2p.mux.InvalidFrameMuxerException
 import io.libp2p.mux.MuxHandler
 import io.libp2p.mux.MuxHandlerAbstractTest
 import io.libp2p.mux.MuxHandlerAbstractTest.AbstractTestMuxFrame.Flag.*
@@ -414,6 +417,52 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
     }
 
     @Test
+    fun `window update granting a window of 2^31 bytes or more lets data through`() {
+        val handler = openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // spend the whole initial window
+        handler.ctx.writeAndFlush("42".repeat(initialWindowSize).fromHex().toByteBuf(allocateBuf()))
+        readYamuxFrameOrThrow().data!!.release()
+        readYamuxFrameOrThrow().data!!.release()
+        assertThat(readYamuxFrame()).isNull()
+
+        // a valid 32-bit delta: the window is now 2^31 bytes
+        ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0x80000000L))
+
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        val frame = readFrameOrThrow()
+        assertThat(frame.data).isEqualTo("1984")
+    }
+
+    @Test
+    fun `window update past 2^32 - 1 is a protocol error`() {
+        val handler = openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // a window of exactly 2^32 - 1 is valid
+        ech.writeInbound(
+            YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, MAX_WINDOW_SIZE - initialWindowSize)
+        )
+        assertThat(ech.isOpen).isTrue()
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readFrameOrThrow().data).isEqualTo("1984")
+
+        // the window is 2^32 - 3, so this delta takes it one byte past 2^32 - 1
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 3))
+        }
+
+        // the connection is closed right away, without a Go Away
+        assertThat(ech.isOpen).isFalse()
+        assertThat(readYamuxFrame()).isNull()
+
+        // and the stream with the overflowed window can't send anything
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readYamuxFrame()).isNull()
+    }
+
+    @Test
     fun `local close for writing should flush buffered data and send close frame on writeWindow update`() {
         val handler = openStreamLocal()
         val muxId = readFrameOrThrow().streamId.toMuxId()
@@ -487,6 +536,74 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         } else {
             assertThat(exception).isInstanceOf(AckBacklogLimitExceededMuxerException::class.java)
         }
+    }
+
+    @Test
+    fun `data frame with FIN flag delivers its data before closing the stream for reading`() {
+        val streamId = openStreamRemote()
+        val handler = childHandlers.last()
+
+        val data = "42".repeat(3).fromHex()
+        ech.writeInbound(
+            YamuxFrame(
+                streamId.toMuxId(),
+                YamuxType.DATA,
+                YamuxFlag.FIN.asSet,
+                data.size.toLong(),
+                data.toByteBuf(allocateBuf())
+            )
+        )
+
+        assertThat(handler.inboundMessages).containsExactly("424242")
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+        assertThat(handler.exceptions).isEmpty()
+    }
+
+    @Test
+    fun `frame with ACK and FIN flags acknowledges and closes the stream for reading`() {
+        val handler = openStreamLocal()
+        val streamId = readFrameOrThrow().streamId
+
+        ech.writeInbound(
+            YamuxFrame(
+                streamId.toMuxId(),
+                YamuxType.WINDOW_UPDATE,
+                setOf(YamuxFlag.ACK, YamuxFlag.FIN),
+                0
+            )
+        )
+
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+        assertThat(handler.exceptions).isEmpty()
+
+        // the ACK freed the only unacknowledged outbound slot, so a full backlog of new streams still opens
+        repeat(ackBacklogLimit) { openStreamLocal() }
+    }
+
+    @Test
+    fun `RST flag resets the stream even if the data of the same frame is rejected`() {
+        val streamId = openStreamRemote()
+        val handler = childHandlers.last()
+
+        ech.writeInbound(
+            YamuxFrame(streamId.toMuxId(), YamuxType.DATA, YamuxFlag.FIN.asSet, 0, null)
+        )
+        assertThat(handler.userEvents).containsExactly(RemoteWriteClosed)
+
+        // data after FIN is rejected, but the RST on the same frame must still reset the stream
+        val data = "42".fromHex()
+        assertThrows<ConnectionClosedException> {
+            ech.writeInbound(
+                YamuxFrame(
+                    streamId.toMuxId(),
+                    YamuxType.DATA,
+                    YamuxFlag.RST.asSet,
+                    data.size.toLong(),
+                    data.toByteBuf(allocateBuf())
+                )
+            )
+        }
+        assertThat(handler.isHandlerRemoved).isTrue()
     }
 
     companion object {

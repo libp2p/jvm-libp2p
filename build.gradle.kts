@@ -36,7 +36,7 @@ configure(
         }
 ) {
     group = "io.libp2p"
-    version = "1.4.0-RELEASE"
+    version = "1.4.1-RELEASE"
 
     apply(plugin = "kotlin")
     apply(plugin = "idea")

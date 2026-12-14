@@ -7,6 +7,7 @@ import io.libp2p.pubsub.gossip.defaultDLazy
 import io.libp2p.pubsub.gossip.defaultDLow
 import io.libp2p.pubsub.gossip.defaultDOut
 import io.libp2p.pubsub.gossip.defaultDScore
+import io.libp2p.pubsub.gossip.defaultMaxAcceptedPruneBackoff
 import java.time.Duration
 
 class GossipParamsBuilder {
@@ -41,6 +42,8 @@ class GossipParamsBuilder {
     private var pruneBackoff: Duration? = null
 
     private var backoffSlack: Duration? = null
+
+    private var maxAcceptedPruneBackoff: Duration? = null
 
     private var gossipFactor: Double? = null
 
@@ -151,6 +154,9 @@ class GossipParamsBuilder {
 
     fun backoffSlack(value: Duration): GossipParamsBuilder = apply { backoffSlack = value }
 
+    fun maxAcceptedPruneBackoff(value: Duration): GossipParamsBuilder =
+        apply { maxAcceptedPruneBackoff = value }
+
     fun gossipFactor(value: Double): GossipParamsBuilder = apply { gossipFactor = value }
 
     fun opportunisticGraftPeers(value: Int): GossipParamsBuilder = apply {
@@ -242,7 +248,11 @@ class GossipParamsBuilder {
             maxSubscriptionsPerRpc = maxSubscriptionsPerRpc!!,
             maxTotalFields = maxTotalFields,
             // defaults to one heartbeat, resolved here so a custom heartbeatInterval is honoured
-            backoffSlack = backoffSlack ?: heartbeatInterval!!
+            backoffSlack = backoffSlack ?: heartbeatInterval!!,
+            // defaults to an hour or to pruneBackoff, whichever is longer, resolved here so a
+            // pruneBackoff above the hour is honoured rather than rejected by GossipParams
+            maxAcceptedPruneBackoff =
+            maxAcceptedPruneBackoff ?: defaultMaxAcceptedPruneBackoff(pruneBackoff!!)
         )
     }
 
