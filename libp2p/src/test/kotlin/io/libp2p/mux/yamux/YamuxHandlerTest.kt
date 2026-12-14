@@ -12,17 +12,13 @@ import io.libp2p.mux.MuxHandlerAbstractTest
 import io.libp2p.mux.MuxHandlerAbstractTest.AbstractTestMuxFrame.Flag.*
 import io.libp2p.tools.readAllBytesAndRelease
 import io.netty.buffer.ByteBuf
-import io.netty.channel.ChannelDuplexHandler
 import io.netty.channel.ChannelHandlerContext
-import io.netty.channel.ChannelPromise
-import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
-import java.nio.channels.ClosedChannelException
 
 class YamuxHandlerTest : MuxHandlerAbstractTest() {
 
@@ -47,8 +43,6 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
             ackBacklogLimit,
             initialWindowSize
         ) {
-            override val goAwayCloseTimeoutMillis = 100L
-
             // MuxHandler consumes the exception. Override this behaviour for testing
             @Deprecated("Deprecated in Java")
             override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
@@ -441,7 +435,7 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
 
     @Test
     fun `window update past 2^32 - 1 is a protocol error`() {
-        openStreamLocal()
+        val handler = openStreamLocal()
         val muxId = readFrameOrThrow().streamId.toMuxId()
 
         // the window is initialWindowSize, so this delta takes it past 2^32 - 1
@@ -449,103 +443,13 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
             ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
         }
 
-        val goAway = readYamuxFrameOrThrow()
-        assertThat(goAway.type).isEqualTo(YamuxType.GO_AWAY)
-        assertThat(goAway.id.id).isEqualTo(YamuxId.SESSION_STREAM_ID)
-        assertThat(goAway.length).isEqualTo(0x1L)
+        // the connection is closed right away, without a Go Away
         assertThat(ech.isOpen).isFalse()
-        assertThat((multistreamHandler as YamuxHandler).goAwayPromise).isCompletedWithValue(0x1L)
-    }
+        assertThat(readYamuxFrame()).isNull()
 
-    // Holds outbound writes like a congested socket or an upstream security handler would,
-    // and fails whatever is still pending when the channel closes
-    class HeldWrites : ChannelDuplexHandler() {
-        val pending = ArrayDeque<Pair<Any, ChannelPromise>>()
-
-        override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
-            pending += msg to promise
-        }
-
-        override fun close(ctx: ChannelHandlerContext, promise: ChannelPromise) {
-            pending.forEach { (msg, p) ->
-                ReferenceCountUtil.release(msg)
-                p.tryFailure(ClosedChannelException())
-            }
-            pending.clear()
-            ctx.close(promise)
-        }
-
-        fun release(ctx: ChannelHandlerContext) {
-            pending.forEach { (msg, p) -> ctx.write(msg, p) }
-            pending.clear()
-            ctx.flush()
-        }
-    }
-
-    private fun holdOutboundWrites() = HeldWrites().also { ech.pipeline().addFirst("heldWrites", it) }
-
-    @Test
-    fun `frames after a protocol error are dropped while the go away write is pending`() {
-        val heldWrites = holdOutboundWrites()
-        openStreamLocal()
-        heldWrites.release(ech.pipeline().context(heldWrites))
-        val muxId = readFrameOrThrow().streamId.toMuxId()
-
-        assertThrows<InvalidFrameMuxerException> {
-            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
-        }
-        assertThat(ech.isOpen).isTrue()
-
-        // Processing this frame would throw UnknownStreamIdMuxerException: not throwing proves it was dropped
-        val data = allocateBuf().writeBytes("1984".fromHex())
-        ech.writeInbound(YamuxFrame(YamuxId(parentChannelId, 99), YamuxType.DATA, YamuxFlag.NONE, 2, data))
-        // allocateBuf() starts at 2 references, one is ours. Only checks that the buffer is not leaked
-        assertThat(data.refCnt()).isEqualTo(1)
-
-        // frames without data are dropped too
-        ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
-        assertThat(ech.isOpen).isTrue()
-    }
-
-    @Test
-    fun `protocol error closes the channel after a timeout if the go away write never completes`() {
-        val heldWrites = holdOutboundWrites()
-        openStreamLocal()
-        heldWrites.release(ech.pipeline().context(heldWrites))
-        val muxId = readFrameOrThrow().streamId.toMuxId()
-
-        assertThrows<InvalidFrameMuxerException> {
-            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
-        }
-        assertThat(ech.isOpen).isTrue()
-
-        Thread.sleep(200)
-        ech.runScheduledPendingTasks()
-        assertThat(ech.isOpen).isFalse()
-    }
-
-    @Test
-    fun `protocol error keeps the channel open until the go away frame is written`() {
-        val heldWrites = holdOutboundWrites()
-        val heldWritesCtx = ech.pipeline().context(heldWrites)
-
-        openStreamLocal()
-        heldWrites.release(heldWritesCtx)
-        val muxId = readFrameOrThrow().streamId.toMuxId()
-
-        assertThrows<InvalidFrameMuxerException> {
-            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
-        }
-
-        // the go away frame is still queued, so the connection must not be closed yet
-        assertThat(ech.isOpen).isTrue()
-
-        heldWrites.release(heldWritesCtx)
-
-        val goAway = readYamuxFrameOrThrow()
-        assertThat(goAway.type).isEqualTo(YamuxType.GO_AWAY)
-        assertThat(goAway.length).isEqualTo(0x1L)
-        assertThat(ech.isOpen).isFalse()
+        // and the stream with the overflowed window can't send anything
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readYamuxFrame()).isNull()
     }
 
     @Test
