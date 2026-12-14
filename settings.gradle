@@ -1,17 +1,44 @@
+// Google's read-only mirror of Maven Central is asked before the plugin portal and Central, so
+// that CI does not depend on Central's per-IP rate limit. GitHub-hosted runners share egress IPs,
+// and Central answers with HTTP 429 once they go over its quota. The plugin portal redirects to
+// Central for anything it does not host, so with the mirror first most lookups never reach Central
+// and its 429s. A miss is a plain 404, so artifacts the mirror does not have (plugin markers,
+// artifacts published in the last few hours) fall through to the repositories below.
+//
+// Only the groups listed in googleGroups are looked up on Google Maven, and it is asked first for
+// those. Without the filter every Android artifact is looked up (and missed) on the mirror, the
+// plugin portal and Central before Google Maven is tried.
+//
+// pluginManagement {} is evaluated on its own before the rest of this file, so it cannot share
+// these definitions and repeats them.
 pluginManagement {
+    def googleGroups = ["com\\.android(\\..*)?", "androidx\\..*", "com\\.google\\.android(\\..*)?", "com\\.google\\.testing\\.platform"]
     repositories {
+        google {
+            content { googleGroups.each { includeGroupByRegex(it) } }
+        }
+        maven {
+            name = "mavenCentralMirror"
+            url = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
         gradlePluginPortal()
         mavenCentral()
-        google()
     }
 }
 
 dependencyResolutionManagement {
+    def googleGroups = ["com\\.android(\\..*)?", "androidx\\..*", "com\\.google\\.android(\\..*)?", "com\\.google\\.testing\\.platform"]
     repositories {
+        google {
+            content { googleGroups.each { includeGroupByRegex(it) } }
+        }
+        maven {
+            name = "mavenCentralMirror"
+            url = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
         mavenCentral()
         maven { url "https://artifacts.consensys.net/public/maven/maven/" }
         maven { url "https://jitpack.io" }
-        google()
     }
 }
 
