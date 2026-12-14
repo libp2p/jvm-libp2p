@@ -51,13 +51,18 @@ open class YamuxHandler(
         }
 
         fun handleFrameRead(msg: YamuxFrame) {
-            handleFlags(msg)
-            when (msg.type) {
-                YamuxType.DATA -> handleDataRead(msg)
-                YamuxType.WINDOW_UPDATE -> handleWindowUpdate(msg)
-                else -> {
-                    /* ignore */
+            handleOpenFlags(msg)
+            try {
+                when (msg.type) {
+                    YamuxType.DATA -> handleDataRead(msg)
+                    YamuxType.WINDOW_UPDATE -> handleWindowUpdate(msg)
+                    else -> {
+                        /* ignore */
+                    }
                 }
+            } finally {
+                // FIN and RST apply after the data of the same frame, even if that data is rejected
+                handleCloseFlags(msg)
             }
         }
 
@@ -84,19 +89,22 @@ open class YamuxHandler(
             drainBufferAndMaybeClose()
         }
 
-        private fun handleFlags(msg: YamuxFrame) {
-            when {
-                YamuxFlag.SYN in msg.flags -> {
-                    // ACK the new stream
-                    writeAndFlushFrame(YamuxFrame(msg.id, YamuxType.WINDOW_UPDATE, YamuxFlag.ACK.asSet, 0))
-                }
+        private fun handleOpenFlags(msg: YamuxFrame) {
+            if (YamuxFlag.SYN in msg.flags) {
+                // ACK the new stream
+                writeAndFlushFrame(YamuxFrame(msg.id, YamuxType.WINDOW_UPDATE, YamuxFlag.ACK.asSet, 0))
+            }
+            if (YamuxFlag.ACK in msg.flags) {
+                acknowledgeOutboundStreamIfNeeded()
+            }
+        }
 
-                YamuxFlag.ACK in msg.flags -> {
-                    acknowledgeOutboundStreamIfNeeded()
-                }
-
-                YamuxFlag.FIN in msg.flags -> onRemoteDisconnect(msg.id)
-                YamuxFlag.RST in msg.flags -> onRemoteClose(msg.id)
+        private fun handleCloseFlags(msg: YamuxFrame) {
+            if (YamuxFlag.FIN in msg.flags) {
+                onRemoteDisconnect(msg.id)
+            }
+            if (YamuxFlag.RST in msg.flags) {
+                onRemoteClose(msg.id)
             }
         }
 
