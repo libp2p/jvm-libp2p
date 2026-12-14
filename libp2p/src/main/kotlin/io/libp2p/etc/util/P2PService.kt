@@ -9,8 +9,10 @@ import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(P2PService::class.java)
 
@@ -212,12 +214,14 @@ abstract class P2PService(
         // mapping is not ours to remove.
         peerIdToPeerHandlerMapMutable.remove(peerHandler.peerId, peerHandler)
         // Teardown first, notification last: a listener throwing is not a reason to leave the
-        // peer's streams open or its state behind.
-        closePeerStreams(peerHandler)
-        releasePeerState(peerHandler)
-        if (wasConnected) {
-            releasePeerIdState(peerHandler)
-            onPeerDisconnected(peerHandler)
+        // peer's streams open or its state behind, nor is a teardown step throwing a reason to
+        // skip the notification.
+        try {
+            closePeerStreams(peerHandler)
+            releasePeerState(peerHandler)
+            if (wasConnected) releasePeerIdState(peerHandler)
+        } finally {
+            if (wasConnected) onPeerDisconnected(peerHandler)
         }
     }
 
@@ -333,6 +337,23 @@ abstract class P2PService(
         } catch (e: Exception) {
             onServiceException(peer, msg, e)
         }
+    }
+
+    /**
+     * Executes the code on the service event thread after [delay]
+     */
+    fun scheduleOnEventThread(delay: Duration, run: () -> Unit) {
+        executor.schedule(
+            {
+                try {
+                    run()
+                } catch (e: Exception) {
+                    onServiceException(null, null, e)
+                }
+            },
+            delay.toMillis(),
+            TimeUnit.MILLISECONDS
+        )
     }
 
     /**

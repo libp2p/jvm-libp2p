@@ -2,6 +2,7 @@ package io.libp2p.pubsub.gossip
 
 import io.libp2p.core.Connection
 import io.libp2p.core.Host
+import io.libp2p.core.Stream
 import io.libp2p.core.dsl.host
 import io.libp2p.core.mux.StreamMuxerProtocol
 import io.libp2p.core.pubsub.MessageApi
@@ -13,12 +14,18 @@ import io.libp2p.etc.util.P2PService.PeerHandler
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.security.noise.NoiseXXSecureChannel
 import io.libp2p.transport.tcp.TcpTransport
+import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelInboundHandlerAdapter
+import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * libp2p allows several connections to the same peer, most commonly when both peers dial each other
@@ -89,6 +96,63 @@ class GossipMultipleConnectionsTest {
 
         waitFor { messages.isNotEmpty() }
         assertThat(messages).hasSize(1).allMatch { it.data.toByteArray().contentEquals(msgBytes) }
+    }
+
+    @Test
+    fun `gossip survives closing the connection its stream is being negotiated on`() {
+        // Holds the negotiation of the first stream host1 opens to host2 by dropping what it reads
+        val heldStream = CompletableFuture<Stream>()
+        host2.addStreamVisitor { stream ->
+            if (!stream.isInitiator && heldStream.complete(stream)) {
+                stream.pushHandler(DropInbound())
+            }
+        }
+
+        val streamConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
+        val remainingConnection = dialAdditionalConnection()
+        heldStream.get(5, TimeUnit.SECONDS)
+        assertThat(gossipConnected(router1)).isFalse
+
+        // Like a peer closing one of the connections both peers dialed at the same time
+        streamConnection.close().get(5, TimeUnit.SECONDS)
+
+        waitFor { gossipConnected(router1) && gossipConnected(router2) }
+        assertThat(router1.submitOnEventThread { router1.peers[0].getOutboundHandler()!!.stream.connection }.join())
+            .isSameAs(remainingConnection)
+    }
+
+    @Test
+    fun `gossip doesn't open a second stream when the old one is dropped after the peer reconnected`() {
+        val streamsFromHost1 = AtomicInteger()
+        host2.addStreamVisitor { if (!it.isInitiator) streamsFromHost1.incrementAndGet() }
+        val oldConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
+        waitFor { gossipConnected(router1) && gossipConnected(router2) }
+        val stalePeer2 = peer(router2)
+
+        // Holds router1's event thread, so that it only sees the old streams go once the stream
+        // over the new connection is negotiated already
+        val eventThreadHeld = CountDownLatch(1)
+        router1.runOnEventThread { eventThreadHeld.await(10, TimeUnit.SECONDS) }
+        oldConnection.close().get(5, TimeUnit.SECONDS)
+        host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
+        waitFor {
+            router2.submitOnEventThread {
+                router2.peers.singleOrNull()?.takeIf { it !== stalePeer2 }?.getInboundHandler() != null
+            }.join()
+        }
+        // host1 reads the negotiation answer right after host2 sent it
+        Thread.sleep(200)
+        eventThreadHeld.countDown()
+
+        waitFor { gossipConnected(router1) && gossipConnected(router2) }
+        Thread.sleep(SingleOutboundStreamPerPeer.FIRST_RETRY_DELAY.toMillis())
+        assertThat(streamsFromHost1.get()).isEqualTo(2)
+    }
+
+    private class DropInbound : ChannelInboundHandlerAdapter() {
+        override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
+            ReferenceCountUtil.release(msg)
+        }
     }
 
     /**

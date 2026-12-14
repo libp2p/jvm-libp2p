@@ -24,8 +24,35 @@ class Gossip @JvmOverloads constructor(
 
     private val logger = LoggerFactory.getLogger(Gossip::class.java)
 
-    private val outboundStreams = SingleOutboundStreamPerPeer { conn ->
-        conn.muxerSession().createStream(listOf(this)).stream
+    // A failed negotiation fails the controller, with NoSuchRemoteProtocolException if the peer
+    // doesn't speak gossip. A binding of its own tells the stream of this attempt apart from any
+    // other gossip stream to the peer.
+    private val outboundStreams = SingleOutboundStreamPerPeer(
+        router::scheduleOnEventThread,
+        router.currentTimeSupplier
+    ) { conn, onReady ->
+        conn.muxerSession().createStream(listOf(OutboundStreamBinding(onReady))).controller
+    }
+
+    private inner class OutboundStreamBinding(private val onReady: (Stream) -> Unit) : ProtocolBinding<Unit> {
+        override val protocolDescriptor get() = this@Gossip.protocolDescriptor
+
+        override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
+            // Ready before the router sees the stream, as it may drop it right away. Failing to hand
+            // it over then fails the controller, which ends the attempt as a failed open.
+            onReady(ch as Stream)
+            return try {
+                this@Gossip.initChannel(ch, selectedProtocol)
+            } catch (e: Exception) {
+                ch.close()
+                CompletableFuture.failedFuture(e)
+            }
+        }
+    }
+
+    init {
+        router.outboundStreamDroppedHandler = outboundStreams::streamDropped
+        router.outboundStreamRejectedHandler = outboundStreams::streamRejected
     }
 
     fun updateTopicScoreParams(scoreParams: Map<String, GossipTopicScoreParams>) {
@@ -68,7 +95,11 @@ class Gossip @JvmOverloads constructor(
 
     override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
         logger.trace("Gossip initChannel - selected protocol: {}", selectedProtocol)
-        router.addPeerWithDebugHandler(ch as Stream, debugGossipHandler)
+        val stream = ch as Stream
+        router.addPeerWithDebugHandler(stream, debugGossipHandler)
+        if (!stream.isInitiator) {
+            outboundStreams.inboundStreamReady(stream)
+        }
         return CompletableFuture.completedFuture(Unit)
     }
 }

@@ -1,7 +1,9 @@
 package io.libp2p.pubsub.gossip
 
+import io.libp2p.core.Connection
 import io.libp2p.core.InternalErrorException
 import io.libp2p.core.PeerId
+import io.libp2p.core.Stream
 import io.libp2p.core.multiformats.Multiaddr
 import io.libp2p.core.pubsub.ValidationResult
 import io.libp2p.etc.types.*
@@ -114,6 +116,19 @@ open class GossipRouter(
     val fanout: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val mesh: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val eventBroadcaster = GossipRouterEventBroadcaster()
+
+    /**
+     * Invoked on the event thread once a peer which had an outbound stream has been dropped, after
+     * both of its streams have been asked to close, with that outbound stream and the connection
+     * which carried the peer's inbound stream if it had one
+     */
+    internal var outboundStreamDroppedHandler: (Stream, Connection?) -> Unit = { _, _ -> }
+
+    /**
+     * Invoked on the event thread once our outbound stream has been rejected, with that stream and
+     * the outbound stream the peer already had, which stays in use
+     */
+    internal var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
 
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
 
@@ -244,9 +259,18 @@ open class GossipRouter(
     private fun isConnected(peerId: PeerId) = peers.any { it.peerId == peerId }
 
     override fun onPeerDisconnected(peer: PeerHandler) {
-        eventBroadcaster.notifyDisconnected(peer.peerId)
-        super.onPeerDisconnected(peer)
+        // the disconnect is notified even if reopening our outbound stream throws
+        try {
+            peer.getOutboundHandler()?.also {
+                outboundStreamDroppedHandler(it.stream, peer.getInboundHandler()?.stream?.connection)
+            }
+        } finally {
+            eventBroadcaster.notifyDisconnected(peer.peerId)
+            super.onPeerDisconnected(peer)
+        }
     }
+
+    override fun outboundStreamRejected(rejected: Stream, kept: Stream) = outboundStreamRejectedHandler(rejected, kept)
 
     override fun releasePeerIdState(peer: PeerHandler) {
         // Both extension negotiation flags are keyed by peer id, so they are released here rather
