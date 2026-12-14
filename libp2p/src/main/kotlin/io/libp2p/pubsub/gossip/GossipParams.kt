@@ -602,8 +602,8 @@ class GossipTopicsScoreParams(
     val topicParams: Map<Topic, GossipTopicScoreParams> = Collections.unmodifiableMap(mutableTopicParams)
 
     /**
-     * Incremented on every [setTopicParams] and [clearTopicParams] call, so score caches can tell that
-     * no topic params changed without looking them up
+     * Incremented on every [clearTopicParams] call and every [setTopicParams] call that changes the
+     * params, so score caches can tell that no topic params changed without looking them up
      */
     internal var version: Long = 0
         private set
@@ -611,10 +611,13 @@ class GossipTopicsScoreParams(
     operator fun get(topic: Topic) = topicParams.getOrDefault(topic, defaultParams)
 
     /**
-     * Sets the params of [topic]. Neither the map nor [version] is synchronized: call this on the thread
+     * Sets the params of [topic]; does nothing when they equal the params already set for it.
+     * Neither the map nor [version] is synchronized: call this on the thread
      * that computes scores, as [GossipScore.updateTopicParams] does through the score executor
      */
     fun setTopicParams(topic: Topic, params: GossipTopicScoreParams) {
+        // a periodic refresh mostly sets params equal to the current ones: keep those and the caches
+        if (mutableTopicParams[topic] == params) return
         mutableTopicParams[topic] = params
         version++
     }
