@@ -438,9 +438,17 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         val handler = openStreamLocal()
         val muxId = readFrameOrThrow().streamId.toMuxId()
 
-        // the window is initialWindowSize, so this delta takes it past 2^32 - 1
+        // a window of exactly 2^32 - 1 is valid
+        ech.writeInbound(
+            YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, MAX_WINDOW_SIZE - initialWindowSize)
+        )
+        assertThat(ech.isOpen).isTrue()
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readFrameOrThrow().data).isEqualTo("1984")
+
+        // the window is 2^32 - 3, so this delta takes it one byte past 2^32 - 1
         assertThrows<InvalidFrameMuxerException> {
-            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0xFFFFFFFFL))
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 3))
         }
 
         // the connection is closed right away, without a Go Away
