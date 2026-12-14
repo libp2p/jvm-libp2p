@@ -846,6 +846,25 @@ class DefaultGossipScoreTest {
     }
 
     @Test
+    fun `expired peer scores release their IP entries`() {
+        val timeController = TimeControllerImpl()
+        timeController.addTime(1.hours)
+        val executor = ControlledExecutorServiceImpl(timeController)
+        val score = DefaultGossipScore(executor = executor) { timeController.time }
+
+        for (i in 1..10) {
+            val peer = PeerId.random()
+            score.notifyConnected(peer, Multiaddr.fromString("/ip4/192.0.2.$i"))
+            score.notifyDisconnected(peer)
+        }
+        assertEquals(10, score.trackedIpCount())
+
+        timeController.addTime(score.peerParams.retainScore + 1.seconds)
+        score.refreshScores()
+        assertEquals(0, score.trackedIpCount())
+    }
+
+    @Test
     fun `peer reconnecting from another IP leaves the colocation set of its previous IP`() {
         val addr1 = Multiaddr.fromString("/ip4/0.0.0.1")
         val addr2 = Multiaddr.fromString("/ip4/0.0.0.2")
@@ -872,9 +891,15 @@ class DefaultGossipScoreTest {
 
         // peer1 reconnects from addr2: addr1 now holds only peer2 and peer3
         score.notifyConnected(peer1, addr2)
+        assertEquals(2, score.trackedIpCount())
         assertEquals(0.0, score.score(peer1))
         assertEquals(0.0, score.score(peer2))
         assertEquals(0.0, score.score(peer3))
+
+        score.notifyConnected(peer2, addr2)
+        score.notifyConnected(peer3, addr2)
+        assertEquals(1, score.trackedIpCount())
+        assertEquals(-1.0, score.score(peer1))
     }
 
     @Test
