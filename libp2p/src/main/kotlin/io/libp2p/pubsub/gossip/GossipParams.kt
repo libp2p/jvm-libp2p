@@ -170,6 +170,9 @@ data class GossipParams(
     /**
      * If a GRAFT comes before [graftFloodThreshold] has elapsed since the last PRUNE,
      * then there is an extra score penalty applied to the peer through P7.
+     * The window assumes the backoff lasts [pruneBackoff], so a backoff of another length shifts it.
+     * Each GRAFT rejected during the backoff makes us PRUNE again, which refreshes the backoff and
+     * restarts the window, so a peer that keeps GRAFTing within it keeps getting the extra penalty.
      */
     val graftFloodThreshold: Duration = 10.seconds,
 
