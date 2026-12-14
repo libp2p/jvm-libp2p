@@ -5,6 +5,7 @@ import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.types.submitAsync
 import io.libp2p.etc.types.toVoidCompletableFuture
+import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.netty.channel.ChannelFuture
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
@@ -108,6 +109,16 @@ abstract class P2PService(
             runOnEventThread(peerHandler) {
                 this.ctx = null
                 streamDisconnected(this)
+            }
+        }
+
+        override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
+            if (evt is RemoteWriteClosed) {
+                // The remote closed the stream, which over QUIC, or with a FIN on a muxer, only
+                // half-closes it here. Like go-libp2p-pubsub on EOF, the peer is gone then.
+                stream.close()
+            } else {
+                ctx.fireUserEventTriggered(evt)
             }
         }
 
