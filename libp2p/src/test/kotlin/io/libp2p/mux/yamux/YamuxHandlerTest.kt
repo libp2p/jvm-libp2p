@@ -8,6 +8,7 @@ import io.libp2p.etc.types.fromHex
 import io.libp2p.etc.types.toHex
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.mux.AckBacklogLimitExceededMuxerException
+import io.libp2p.mux.InvalidFrameMuxerException
 import io.libp2p.mux.MuxHandler
 import io.libp2p.mux.MuxHandlerAbstractTest
 import io.libp2p.mux.MuxHandlerAbstractTest.AbstractTestMuxFrame.Flag.*
@@ -413,6 +414,52 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
         assertThat(msgPart3.length).isEqualTo(1L)
         assertThat(msgPart3.data!!.readableBytes()).isEqualTo(1)
         msgPart3.data!!.release()
+    }
+
+    @Test
+    fun `window update granting a window of 2^31 bytes or more lets data through`() {
+        val handler = openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // spend the whole initial window
+        handler.ctx.writeAndFlush("42".repeat(initialWindowSize).fromHex().toByteBuf(allocateBuf()))
+        readYamuxFrameOrThrow().data!!.release()
+        readYamuxFrameOrThrow().data!!.release()
+        assertThat(readYamuxFrame()).isNull()
+
+        // a valid 32-bit delta: the window is now 2^31 bytes
+        ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 0x80000000L))
+
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        val frame = readFrameOrThrow()
+        assertThat(frame.data).isEqualTo("1984")
+    }
+
+    @Test
+    fun `window update past 2^32 - 1 is a protocol error`() {
+        val handler = openStreamLocal()
+        val muxId = readFrameOrThrow().streamId.toMuxId()
+
+        // a window of exactly 2^32 - 1 is valid
+        ech.writeInbound(
+            YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, MAX_WINDOW_SIZE - initialWindowSize)
+        )
+        assertThat(ech.isOpen).isTrue()
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readFrameOrThrow().data).isEqualTo("1984")
+
+        // the window is 2^32 - 3, so this delta takes it one byte past 2^32 - 1
+        assertThrows<InvalidFrameMuxerException> {
+            ech.writeInbound(YamuxFrame(muxId, YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, 3))
+        }
+
+        // the connection is closed right away, without a Go Away
+        assertThat(ech.isOpen).isFalse()
+        assertThat(readYamuxFrame()).isNull()
+
+        // and the stream with the overflowed window can't send anything
+        handler.ctx.writeAndFlush("1984".fromHex().toByteBuf(allocateBuf()))
+        assertThat(readYamuxFrame()).isNull()
     }
 
     @Test
