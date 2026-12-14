@@ -221,6 +221,10 @@ abstract class AbstractRouter(
     /** Called for an inbound RPC discarded without being processed. */
     protected open fun notifyRpcDropped(peer: PeerHandler, rpc: Rpc.RPC) {}
 
+    override fun onInboundDropped(peer: PeerHandler, msg: Any) {
+        notifyRpcDropped(peer, msg as Rpc.RPC)
+    }
+
     override fun onInbound(peer: PeerHandler, msg: Any) {
         msg as Rpc.RPC
 
@@ -361,10 +365,10 @@ abstract class AbstractRouter(
         broadcastInbound(msgs, receivedFrom)
     }
 
-    override fun onPeerDisconnected(peer: PeerHandler) {
-        super.onPeerDisconnected(peer)
+    override fun releasePeerState(peer: PeerHandler) {
         peersTopics.removeAllByFirst(peer)
         pendingRpcParts.onDisconnected(peer)
+        super.releasePeerState(peer)
     }
 
     override fun onPeerWireException(peer: PeerHandler?, cause: Throwable) {

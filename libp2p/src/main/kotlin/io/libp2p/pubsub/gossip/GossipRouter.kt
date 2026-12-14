@@ -245,12 +245,22 @@ open class GossipRouter(
 
     override fun onPeerDisconnected(peer: PeerHandler) {
         eventBroadcaster.notifyDisconnected(peer.peerId)
+        super.onPeerDisconnected(peer)
+    }
+
+    override fun releasePeerIdState(peer: PeerHandler) {
+        // Both extension negotiation flags are keyed by peer id, so they are released here rather
+        // than in releasePeerState, which runs again when the peer's other stream closes.
+        gossipExtensionsState.onPeerDisconnected(peer.peerId)
+        super.releasePeerIdState(peer)
+    }
+
+    override fun releasePeerState(peer: PeerHandler) {
         mesh.values.forEach { it.remove(peer) }
         fanout.values.forEach { it.remove(peer) }
         acceptRequestsWhitelist -= peer
         slowPeerQueuePressure -= peer
-        gossipExtensionsState.onPeerDisconnected(peer.peerId)
-        super.onPeerDisconnected(peer)
+        super.releasePeerState(peer)
     }
 
     override fun onPeerActive(peer: PeerHandler) {
@@ -505,7 +515,9 @@ open class GossipRouter(
         val peerScore = score.score(peer.peerId)
         if (peerScore < scoreParams.gossipThreshold) return
         msg.messageIDsList
-            .mapNotNull { mCache.getMessageForPeer(peer.peerId, it.toWBytes()) }
+            .map { it.toWBytes() }
+            .filterNot { peerDoesNotWantMessage(peer, it) }
+            .mapNotNull { mCache.getMessageForPeer(peer.peerId, it) }
             .filter { it.sentCount < params.gossipRetransmission }
             .forEach { submitPublishMessageSilently(peer, it.msg) }
     }
