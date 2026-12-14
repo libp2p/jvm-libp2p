@@ -1,0 +1,17 @@
+[package]
+name = "waggle-peer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "A Waggle peer driven over stdin/stdout, for jvm-libp2p's interop tests"
+
+# The revisions Lighthouse's Waggle branch (kamilsa/lighthouse, leanvm-proof-broadcast) pins.
+[dependencies]
+bytes = "1"
+futures = "0.3"
+hex = "0.4"
+libp2p = { git = "https://github.com/sigp/rust-libp2p", rev = "a5abdd2038d68362bdd3c0226ae177fe64a3a3d0", features = ["ed25519", "noise", "quic", "tcp", "tokio", "yamux"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt"] }
+waggle = { git = "https://github.com/dknopik/waggle", rev = "f437548aae1ff89f64209ef06b3b451e12de7ee8" }
+
+[workspace]

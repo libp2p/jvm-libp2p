@@ -21,8 +21,11 @@ jobs:
           distribution: temurin
           java-version: 11
 
+      # Uses the default "enhanced" cache provider (free for public repositories). The MIT
+      # "basic" provider shares one cache key between the build and publish jobs, has no restore
+      # keys, and fails to save on Windows while the Gradle daemon holds its lock files.
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Publish to Cloudsmith
         run: ./gradlew publish -PcloudsmithUser=${{ secrets.CLOUDSMITH_USER }} -PcloudsmithApiKey=${{ secrets.CLOUDSMITH_API_KEY }}
