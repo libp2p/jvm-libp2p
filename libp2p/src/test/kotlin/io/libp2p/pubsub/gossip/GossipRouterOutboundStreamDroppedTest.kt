@@ -32,6 +32,12 @@ class GossipRouterOutboundStreamDroppedTest {
     fun `notifies the drop of a peer with its outbound stream and the connection of its inbound one`() {
         val outbound = routerA.connect(routerB)
         val inbound = routerB.connect(routerA)
+        // whether our outbound and the peer's inbound stream were still open when the handler ran
+        val openOnDrop = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+        gossipRouterA.outboundStreamDroppedHandler = { stream, conn ->
+            openOnDrop += outbound.ch1.isOpen to inbound.ch2.isOpen
+            drops += stream to conn
+        }
         waitFor { peerStreams() == 2 }
         val (outboundStream, inboundConnection) =
             gossipRouterA.submitOnEventThread {
@@ -43,7 +49,8 @@ class GossipRouterOutboundStreamDroppedTest {
 
         waitFor { peerStreams() == 0 }
         assertThat(drops).containsExactly(outboundStream to inboundConnection)
-        assertThat(outbound.ch1.isOpen).isFalse()
+        // both were asked to close first, so the peer gets the reset ahead of our next stream
+        assertThat(openOnDrop).containsExactly(false to false)
     }
 
     @Test
