@@ -224,11 +224,15 @@ abstract class P2PService(
         peerIdToPeerHandlerMapMutable.remove(peerHandler.peerId, peerHandler)
         // Teardown first, notification last: a listener throwing is not a reason to leave the
         // peer's streams open or its state behind, nor is a teardown step throwing a reason to
-        // skip the notification.
+        // skip the notification. The peer id state goes even if the steps before it throw, since
+        // the notification may bring the peer straight back and it must not inherit that state.
         try {
-            closePeerStreams(peerHandler)
-            releasePeerState(peerHandler)
-            if (wasConnected) releasePeerIdState(peerHandler)
+            try {
+                closePeerStreams(peerHandler)
+                releasePeerState(peerHandler)
+            } finally {
+                if (wasConnected) releasePeerIdState(peerHandler)
+            }
         } finally {
             if (wasConnected) onPeerDisconnected(peerHandler)
         }

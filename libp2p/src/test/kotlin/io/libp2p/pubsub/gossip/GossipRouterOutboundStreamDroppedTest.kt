@@ -1,9 +1,10 @@
 package io.libp2p.pubsub.gossip
 
 import io.libp2p.core.Connection
+import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.util.P2PService.PeerHandler
-import io.libp2p.pubsub.PubsubProtocol
+import io.libp2p.pubsub.PubsubProtocol.Gossip_V_1_3
 import io.libp2p.pubsub.TestRouter
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.transport.implementation.StreamOverNetty
@@ -111,18 +112,64 @@ class GossipRouterOutboundStreamDroppedTest {
         assertThat(dropsC.map { it.channel }).containsExactly(outbound.ch1)
     }
 
+    @Test
+    fun `releases the extension negotiation state of a peer even when releasing its other state throws`() {
+        val throwingRouter = TestRouter("C", ThrowingReleaseRouterBuilder().apply { protocol = Gossip_V_1_3 }.build())
+        val gossipRouterC = throwingRouter.router as GossipRouter
+        val routerD = TestRouter("D", GossipRouterBuilder(protocol = Gossip_V_1_3).build())
+        val gossipRouterD = routerD.router as GossipRouter
+        val peerC = throwingRouter.peerId
+        val peerD = routerD.peerId
+        fun negotiated(router: GossipRouter, peer: PeerId) =
+            router.submitOnEventThread {
+                router.gossipExtensionsState.hasSentControlExtensionsTo(peer) &&
+                    router.gossipExtensionsState.hasReceivedControlExtensionsFrom(peer)
+            }.get(5, TimeUnit.SECONDS)
+        val outbound = throwingRouter.connect(routerD)
+        val inbound = routerD.connect(throwingRouter)
+        waitFor { negotiated(gossipRouterC, peerD) && negotiated(gossipRouterD, peerC) }
+
+        inbound.ch2.close()
+        // D drops C too, cleanly, so both sides start the next peering from scratch
+        inbound.ch1.close()
+        outbound.ch2.close()
+
+        waitFor { gossipRouterC.submitOnEventThread { gossipRouterC.peers.isEmpty() }.get(5, TimeUnit.SECONDS) }
+        waitFor { gossipRouterD.submitOnEventThread { gossipRouterD.peers.isEmpty() }.get(5, TimeUnit.SECONDS) }
+        assertThat(
+            gossipRouterC.submitOnEventThread {
+                gossipRouterC.gossipExtensionsState.hasSentControlExtensionsTo(peerD) ||
+                    gossipRouterC.gossipExtensionsState.hasReceivedControlExtensionsFrom(peerD)
+            }.get(5, TimeUnit.SECONDS)
+        ).isFalse()
+
+        // the next peering negotiates the extensions again, without C taking D's ones as a repeat
+        throwingRouter.connect(routerD)
+        routerD.connect(throwingRouter)
+        waitFor { negotiated(gossipRouterC, peerD) && negotiated(gossipRouterD, peerC) }
+        // sent after D's ControlExtensions on the same stream, so C has processed those once it sees this
+        gossipRouterD.subscribe("topic")
+        waitFor { gossipRouterC.getPeerTopics().join()[peerD].orEmpty().contains("topic") }
+        val score = gossipRouterC.score as DefaultGossipScore
+        assertThat(
+            gossipRouterC.submitOnEventThread { score.peerScores[peerD]?.behaviorPenalty ?: 0.0 }
+                .get(5, TimeUnit.SECONDS)
+        ).isZero()
+    }
+
     private class ThrowingReleaseRouterBuilder : GossipRouterBuilder() {
-        override fun createGossipRouter(): GossipRouter =
-            object : GossipRouter(
+        override fun createGossipRouter(): GossipRouter {
+            val score = DefaultGossipScore(scoreParams, scheduledAsyncExecutor, currentTimeSupplier)
+            val router = object : GossipRouter(
                 params = params,
                 scoreParams = scoreParams,
                 currentTimeSupplier = currentTimeSupplier,
                 random = random,
                 name = "throwing",
                 mCache = mCache,
-                score = DefaultGossipScore(scoreParams, scheduledAsyncExecutor, currentTimeSupplier),
+                score = score,
                 subscriptionTopicSubscriptionFilter = subscriptionTopicSubscriptionFilter,
-                protocol = PubsubProtocol.Gossip_V_1_1,
+                protocol = protocol,
                 executor = scheduledAsyncExecutor,
                 messageFactory = messageFactory,
                 seenMessages = seenCache,
@@ -133,6 +180,10 @@ class GossipRouterOutboundStreamDroppedTest {
                     throw RuntimeException("Test exception")
                 }
             }
+            // as GossipRouterBuilder does, so router misbehaviour reaches the score
+            router.eventBroadcaster.listeners += score
+            return router
+        }
     }
 
     private val Stream.channel get() = (this as StreamOverNetty).nettyChannel

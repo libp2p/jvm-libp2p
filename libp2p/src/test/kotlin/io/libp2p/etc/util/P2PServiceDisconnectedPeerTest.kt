@@ -32,7 +32,10 @@ class P2PServiceDisconnectedPeerTest {
         val disconnected = mutableListOf<PeerHandler>()
         val released = mutableListOf<PeerHandler>()
         val idReleased = mutableListOf<PeerHandler>()
+        val teardown = mutableListOf<String>()
         var failOnDisconnect = false
+        var failOnRelease = false
+        var failOnIdRelease = false
 
         override fun initChannel(streamHandler: StreamHandler) {}
         override fun pollOutboundMessage(peer: PeerHandler): MessageAndPromise? = null
@@ -46,14 +49,19 @@ class P2PServiceDisconnectedPeerTest {
             dropped += msg
         }
         override fun onPeerDisconnected(peer: PeerHandler) {
+            teardown += "disconnected"
             if (failOnDisconnect) throw RuntimeException("disconnect callback failed")
             disconnected += peer
         }
         override fun releasePeerState(peer: PeerHandler) {
             released += peer
+            teardown += "released"
+            if (failOnRelease) throw RuntimeException("release failed")
         }
         override fun releasePeerIdState(peer: PeerHandler) {
             idReleased += peer
+            teardown += "idReleased"
+            if (failOnIdRelease) throw RuntimeException("id release failed")
         }
 
         fun addStream(stream: Stream): StreamHandler = StreamHandler(stream).also { streamAdded(it) }
@@ -138,6 +146,35 @@ class P2PServiceDisconnectedPeerTest {
         assertThat(service.idReleased).containsExactly(peer)
         assertThat(service.peers).isEmpty()
         assertThat(service.peerIdToPeerHandlerMap).isEmpty()
+    }
+
+    @Test
+    fun `peer id state is released before the peer is reported gone even when releasing its state throws`() {
+        // The disconnect callback can bring the peer back straight away, which must not inherit
+        // what was keyed by its peer id
+        val ourStreamHandler = service.addStream(stream(initiator = true))
+        service.addStream(stream(initiator = false))
+        val peer = service.peers.single()
+        service.failOnRelease = true
+
+        assertThatThrownBy { service.close(ourStreamHandler) }.hasMessage("release failed")
+
+        assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
+        assertThat(service.idReleased).containsExactly(peer)
+        assertThat(service.disconnected).containsExactly(peer)
+    }
+
+    @Test
+    fun `the peer is reported gone even when releasing its peer id state throws`() {
+        val ourStreamHandler = service.addStream(stream(initiator = true))
+        service.addStream(stream(initiator = false))
+        val peer = service.peers.single()
+        service.failOnIdRelease = true
+
+        assertThatThrownBy { service.close(ourStreamHandler) }.hasMessage("id release failed")
+
+        assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
+        assertThat(service.disconnected).containsExactly(peer)
     }
 
     @Test
