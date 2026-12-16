@@ -26,10 +26,11 @@ class Gossip @JvmOverloads constructor(
 
     // A failed negotiation fails the controller, with NoSuchRemoteProtocolException if the peer
     // doesn't speak gossip. A binding of its own tells the stream of this attempt apart from any
-    // other gossip stream to the peer.
+    // other gossip stream to the peer. The router's clock is read on each use rather than here,
+    // so a router mocked without one still builds.
     private val outboundStreams = SingleOutboundStreamPerPeer(
         router::scheduleOnEventThread,
-        router.currentTimeSupplier
+        { router.currentTimeSupplier() }
     ) { conn, onReady ->
         conn.muxerSession().createStream(listOf(OutboundStreamBinding(onReady))).controller
     }
