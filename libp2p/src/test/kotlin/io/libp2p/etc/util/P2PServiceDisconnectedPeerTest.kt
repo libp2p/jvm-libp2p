@@ -34,6 +34,7 @@ class P2PServiceDisconnectedPeerTest {
         val idReleased = mutableListOf<PeerHandler>()
         val teardown = mutableListOf<String>()
         var failOnDisconnect = false
+        var failOnClose = false
         var failOnRelease = false
         var failOnIdRelease = false
 
@@ -52,6 +53,10 @@ class P2PServiceDisconnectedPeerTest {
             teardown += "disconnected"
             if (failOnDisconnect) throw RuntimeException("disconnect callback failed")
             disconnected += peer
+        }
+        override fun closePeerStreams(peer: PeerHandler) {
+            super.closePeerStreams(peer)
+            if (failOnClose) throw RuntimeException("close failed")
         }
         override fun releasePeerState(peer: PeerHandler) {
             released += peer
@@ -165,6 +170,22 @@ class P2PServiceDisconnectedPeerTest {
     }
 
     @Test
+    fun `peer state is released and the peer reported gone even when closing its streams throws`() {
+        // Left behind, the dead handler stays in the service until the other stream closes, and for
+        // good if the failed close left it open
+        val ourStreamHandler = service.addStream(stream(initiator = true))
+        service.addStream(stream(initiator = false))
+        val peer = service.peers.single()
+        service.failOnClose = true
+
+        assertThatThrownBy { service.close(ourStreamHandler) }.hasMessage("close failed")
+
+        assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
+        assertThat(service.released).containsExactly(peer)
+        assertThat(service.disconnected).containsExactly(peer)
+    }
+
+    @Test
     fun `the peer is reported gone even when releasing its peer id state throws`() {
         val ourStreamHandler = service.addStream(stream(initiator = true))
         service.addStream(stream(initiator = false))
@@ -174,6 +195,7 @@ class P2PServiceDisconnectedPeerTest {
         assertThatThrownBy { service.close(ourStreamHandler) }.hasMessage("id release failed")
 
         assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
+        assertThat(service.released).containsExactly(peer)
         assertThat(service.disconnected).containsExactly(peer)
     }
 
