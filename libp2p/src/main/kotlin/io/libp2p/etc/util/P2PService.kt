@@ -6,7 +6,7 @@ import io.libp2p.core.Stream
 import io.libp2p.etc.types.submitAsync
 import io.libp2p.etc.types.toVoidCompletableFuture
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
-import io.netty.channel.ChannelFuture
+import io.libp2p.transport.implementation.P2PChannelOverNetty
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
@@ -68,16 +68,19 @@ abstract class P2PService(
         var closed = false
         var aborted = false // indicates that stream was closed on init and [peerHandler] may not be initialized
         private var peerHandler: PeerHandler? = null
-        private var channelCloseFuture: ChannelFuture? = null
 
         /**
          * Whether the underlying channel is closed already. Unlike [closed] this is true as soon as
-         * the channel closes, before the channel unregistration reaches the event thread
+         * the channel closes, before the channel unregistration reaches the event thread. Read from
+         * the [stream] rather than set up in [handlerAdded], so that it holds for subclasses
+         * overriding that without calling super. The Netty close future is preferred over
+         * [Stream.closeFuture], which may complete later, on the channel's event loop.
          */
-        val isChannelClosed get() = channelCloseFuture?.isDone == true
+        val isChannelClosed: Boolean
+            get() = (stream as? P2PChannelOverNetty)?.nettyChannel?.closeFuture()?.isDone
+                ?: stream.closeFuture().isDone
 
-        override fun handlerAdded(ctx: ChannelHandlerContext) {
-            channelCloseFuture = ctx.channel().closeFuture()
+        override fun handlerAdded(ctx: ChannelHandlerContext?) {
             runOnEventThread {
                 streamAdded(this)
             }
