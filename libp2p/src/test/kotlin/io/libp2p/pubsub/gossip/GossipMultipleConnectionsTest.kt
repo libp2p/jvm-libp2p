@@ -10,9 +10,11 @@ import io.libp2p.core.pubsub.Subscriber
 import io.libp2p.core.pubsub.Topic
 import io.libp2p.etc.types.toByteArray
 import io.libp2p.etc.types.toByteBuf
+import io.libp2p.etc.util.P2PService
 import io.libp2p.etc.util.P2PService.PeerHandler
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.security.noise.NoiseXXSecureChannel
+import io.libp2p.transport.implementation.P2PChannelOverNetty
 import io.libp2p.transport.tcp.TcpTransport
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
@@ -125,29 +127,33 @@ class GossipMultipleConnectionsTest {
     fun `gossip doesn't open a second stream when the old one is dropped after the peer reconnected`() {
         val streamsFromHost1 = AtomicInteger()
         host2.addStreamVisitor { if (!it.isInitiator) streamsFromHost1.incrementAndGet() }
+        val host1Streams = CopyOnWriteArrayList<Stream>()
+        host1.addStreamVisitor { if (it.isInitiator) host1Streams += it }
         val oldConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
         waitFor { gossipConnected(router1) && gossipConnected(router2) }
-        val stalePeer2 = peer(router2)
 
         // Holds router1's event thread, so that it only sees the old streams go once the stream
-        // over the new connection is negotiated already
+        // over the new connection was handed to it already. Held for longer than waitFor waits, so
+        // that it can't let go before that.
         val eventThreadHeld = CountDownLatch(1)
-        router1.runOnEventThread { eventThreadHeld.await(10, TimeUnit.SECONDS) }
+        router1.runOnEventThread { eventThreadHeld.await(30, TimeUnit.SECONDS) }
         oldConnection.close().get(5, TimeUnit.SECONDS)
-        host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
-        waitFor {
-            router2.submitOnEventThread {
-                router2.peers.singleOrNull()?.takeIf { it !== stalePeer2 }?.getInboundHandler() != null
-            }.join()
-        }
-        // host1 reads the negotiation answer right after host2 sent it
-        Thread.sleep(200)
+        val newConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
+        // Gossip marks the new stream ready, which makes it the one the drop of the old stream is
+        // compared with, before handing it to the router, which puts its handler in the pipeline
+        waitFor { host1Streams.any { it.connection === newConnection && it.hasRouterHandler() } }
         eventThreadHeld.countDown()
 
         waitFor { gossipConnected(router1) && gossipConnected(router2) }
+        // Once router1 has processed the drop, a stream reopened for it is opened straight away, or
+        // after FIRST_RETRY_DELAY if it counted as a second failure. Gives it that long to show up.
+        router1.submitOnEventThread { }.join()
         Thread.sleep(SingleOutboundStreamPerPeer.FIRST_RETRY_DELAY.toMillis())
         assertThat(streamsFromHost1.get()).isEqualTo(2)
     }
+
+    private fun Stream.hasRouterHandler() =
+        (this as P2PChannelOverNetty).nettyChannel.pipeline().get(P2PService.StreamHandler::class.java) != null
 
     private class DropInbound : ChannelInboundHandlerAdapter() {
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
