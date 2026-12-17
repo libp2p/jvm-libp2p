@@ -130,6 +130,20 @@ open class GossipRouter(
      */
     internal var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
 
+    private var outboundStreamsAttached = false
+
+    /**
+     * Sets [outboundStreamDroppedHandler] and [outboundStreamRejectedHandler] for the [Gossip] built
+     * on this router. Only one can be: a second one would take the handlers over, and the first
+     * would silently stop reopening its outbound streams.
+     */
+    internal fun attachOutboundStreams(dropped: (Stream, Connection?) -> Unit, rejected: (Stream, Stream) -> Unit) {
+        check(!outboundStreamsAttached) { "A Gossip is built on this router already, it can't serve another one" }
+        outboundStreamsAttached = true
+        outboundStreamDroppedHandler = dropped
+        outboundStreamRejectedHandler = rejected
+    }
+
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
 
     private val lastPublished = linkedMapOf<Topic, Long>()

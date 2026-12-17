@@ -52,8 +52,7 @@ class Gossip @JvmOverloads constructor(
     }
 
     init {
-        router.outboundStreamDroppedHandler = outboundStreams::streamDropped
-        router.outboundStreamRejectedHandler = outboundStreams::streamRejected
+        router.attachOutboundStreams(outboundStreams::streamDropped, outboundStreams::streamRejected)
     }
 
     fun updateTopicScoreParams(scoreParams: Map<String, GossipTopicScoreParams>) {

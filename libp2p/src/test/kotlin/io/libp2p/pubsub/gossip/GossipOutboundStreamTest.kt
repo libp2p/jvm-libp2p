@@ -18,6 +18,7 @@ import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CompletableFuture
@@ -57,6 +58,13 @@ class GossipOutboundStreamTest {
     @AfterEach
     fun stopHosts() {
         if (::remoteHost.isInitialized) stopAll(gossipHost, remoteHost) else stopAll(gossipHost)
+    }
+
+    @Test
+    fun `a second gossip can't be built on the router of another`() {
+        // It would take over the router's outbound stream handlers, and the first one would stop
+        // reopening its streams
+        assertThatThrownBy { Gossip(router) }.isInstanceOf(IllegalStateException::class.java)
     }
 
     @Test
