@@ -123,13 +123,13 @@ open class GossipRouter(
      * both of its streams have been asked to close, with that outbound stream and the connection
      * which carried the peer's inbound stream if it had one
      */
-    internal var outboundStreamDroppedHandler: (Stream, Connection?) -> Unit = { _, _ -> }
+    private var outboundStreamDroppedHandler: (Stream, Connection?) -> Unit = { _, _ -> }
 
     /**
      * Invoked on the event thread once our outbound stream has been rejected, with that stream and
      * the outbound stream the peer already had, which stays in use
      */
-    internal var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
+    private var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
 
     private var outboundStreamsAttached = false
 

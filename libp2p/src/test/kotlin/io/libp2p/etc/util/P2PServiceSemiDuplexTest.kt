@@ -27,7 +27,7 @@ class P2PServiceSemiDuplexTest {
 
     @Test
     fun `stream added after the other stream of its peer was closed is kept when dropping the stale peer throws`() {
-        gossipRouterA.outboundStreamDroppedHandler = { _, _ -> throw RuntimeException("Test exception") }
+        gossipRouterA.attachOutboundStreams({ _, _ -> throw RuntimeException("Test exception") }, { _, _ -> })
         val listener = mockk<GossipRouterEventListener>(relaxed = true)
         gossipRouterA.eventBroadcaster.listeners += listener
 

@@ -137,18 +137,23 @@ class GossipMultipleConnectionsTest {
         // that it can't let go before that.
         val eventThreadHeld = CountDownLatch(1)
         router1.runOnEventThread { eventThreadHeld.await(30, TimeUnit.SECONDS) }
-        oldConnection.close().get(5, TimeUnit.SECONDS)
-        val newConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
-        // Gossip marks the new stream ready, which makes it the one the drop of the old stream is
-        // compared with, before handing it to the router, which puts its handler in the pipeline
-        waitFor { host1Streams.any { it.connection === newConnection && it.hasRouterHandler() } }
-        eventThreadHeld.countDown()
+        try {
+            oldConnection.close().get(5, TimeUnit.SECONDS)
+            val newConnection = host1.network.connect(host2.peerId, host2Address).get(10, TimeUnit.SECONDS)
+            // Gossip marks the new stream ready, which makes it the one the drop of the old stream is
+            // compared with, before handing it to the router, which puts its handler in the pipeline
+            waitFor { host1Streams.any { it.connection === newConnection && it.hasRouterHandler() } }
+        } finally {
+            // a failed wait must not leave the event thread blocked through the teardown
+            eventThreadHeld.countDown()
+        }
 
         waitFor { gossipConnected(router1) && gossipConnected(router2) }
         // Once router1 has processed the drop, a stream reopened for it is opened straight away, or
-        // after FIRST_RETRY_DELAY if it counted as a second failure. Gives it that long to show up.
+        // after FIRST_RETRY_DELAY if it counted as a second failure. Gives it that long, and some
+        // margin for the open to reach host2, to show up.
         router1.submitOnEventThread { }.join()
-        Thread.sleep(SingleOutboundStreamPerPeer.FIRST_RETRY_DELAY.toMillis())
+        Thread.sleep(SingleOutboundStreamPerPeer.FIRST_RETRY_DELAY.toMillis() + 500)
         assertThat(streamsFromHost1.get()).isEqualTo(2)
     }
 

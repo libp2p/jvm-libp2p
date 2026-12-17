@@ -23,9 +23,14 @@ class GossipRouterOutboundStreamDroppedTest {
     private val drops = CopyOnWriteArrayList<Pair<Stream, Connection?>>()
     private val rejections = CopyOnWriteArrayList<Pair<Channel, Channel>>()
 
+    // the router takes its handlers once, so a test replaces this one to change what a drop does
+    private var onDrop: (Stream, Connection?) -> Unit = { stream, conn -> drops += stream to conn }
+
     init {
-        gossipRouterA.outboundStreamDroppedHandler = { stream, conn -> drops += stream to conn }
-        gossipRouterA.outboundStreamRejectedHandler = { rejected, kept -> rejections += rejected.channel to kept.channel }
+        gossipRouterA.attachOutboundStreams(
+            { stream, conn -> onDrop(stream, conn) },
+            { rejected, kept -> rejections += rejected.channel to kept.channel }
+        )
     }
 
     @Test
@@ -34,7 +39,7 @@ class GossipRouterOutboundStreamDroppedTest {
         val inbound = routerB.connect(routerA)
         // whether our outbound and the peer's inbound stream were still open when the handler ran
         val openOnDrop = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
-        gossipRouterA.outboundStreamDroppedHandler = { stream, conn ->
+        onDrop = { stream, conn ->
             openOnDrop += outbound.ch1.isOpen to inbound.ch2.isOpen
             drops += stream to conn
         }
@@ -103,7 +108,7 @@ class GossipRouterOutboundStreamDroppedTest {
         val throwingRouter = TestRouter("C", ThrowingReleaseRouterBuilder().build())
         val gossipRouterC = throwingRouter.router as GossipRouter
         val dropsC = CopyOnWriteArrayList<Stream>()
-        gossipRouterC.outboundStreamDroppedHandler = { stream, _ -> dropsC += stream }
+        gossipRouterC.attachOutboundStreams({ stream, _ -> dropsC += stream }, { _, _ -> })
         val outbound = throwingRouter.connect(routerB)
         val inbound = routerB.connect(throwingRouter)
         waitFor { gossipRouterC.submitOnEventThread { gossipRouterC.peers.size }.get(5, TimeUnit.SECONDS) == 1 }

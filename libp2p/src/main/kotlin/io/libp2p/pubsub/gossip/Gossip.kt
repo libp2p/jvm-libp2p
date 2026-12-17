@@ -51,10 +51,6 @@ class Gossip @JvmOverloads constructor(
         }
     }
 
-    init {
-        router.attachOutboundStreams(outboundStreams::streamDropped, outboundStreams::streamRejected)
-    }
-
     fun updateTopicScoreParams(scoreParams: Map<String, GossipTopicScoreParams>) {
         router.score.updateTopicParams(scoreParams)
     }
@@ -90,6 +86,11 @@ class Gossip @JvmOverloads constructor(
                 ProtocolDescriptor(PubsubProtocol.Gossip_V_1_0.announceStr)
             }
         }
+
+    // Last, after every property initializer: a Gossip that fails to build must not hold the router
+    init {
+        router.attachOutboundStreams(outboundStreams::streamDropped, outboundStreams::streamRejected)
+    }
 
     override fun handleConnection(conn: Connection) = outboundStreams.handleConnection(conn)
 
