@@ -1,11 +1,14 @@
 package io.libp2p.pubsub.gossip
 
+import io.libp2p.core.Connection
 import io.libp2p.core.InternalErrorException
 import io.libp2p.core.PeerId
+import io.libp2p.core.Stream
 import io.libp2p.core.multiformats.Multiaddr
 import io.libp2p.core.pubsub.ValidationResult
 import io.libp2p.etc.types.*
 import io.libp2p.etc.util.P2PService
+import io.libp2p.etc.util.runAll
 import io.libp2p.pubsub.*
 import io.libp2p.pubsub.PubsubRpcLimits
 import org.slf4j.LoggerFactory
@@ -114,6 +117,33 @@ open class GossipRouter(
     val fanout: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val mesh: MutableMap<Topic, MutableSet<PeerHandler>> = linkedMapOf()
     val eventBroadcaster = GossipRouterEventBroadcaster()
+
+    /**
+     * Invoked on the event thread once a peer which had an outbound stream has been dropped, after
+     * both of its streams have been asked to close, with that outbound stream and the connection
+     * which carried the peer's inbound stream if it had one
+     */
+    private var outboundStreamDroppedHandler: (Stream, Connection?) -> Unit = { _, _ -> }
+
+    /**
+     * Invoked on the event thread once our outbound stream has been rejected, with that stream and
+     * the outbound stream the peer already had, which stays in use
+     */
+    private var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
+
+    private var outboundStreamsAttached = false
+
+    /**
+     * Sets [outboundStreamDroppedHandler] and [outboundStreamRejectedHandler] for the [Gossip] built
+     * on this router. Only one can be: a second one would take the handlers over, and the first
+     * would silently stop reopening its outbound streams.
+     */
+    internal fun attachOutboundStreams(dropped: (Stream, Connection?) -> Unit, rejected: (Stream, Stream) -> Unit) {
+        check(!outboundStreamsAttached) { "A Gossip is built on this router already, it can't serve another one" }
+        outboundStreamsAttached = true
+        outboundStreamDroppedHandler = dropped
+        outboundStreamRejectedHandler = rejected
+    }
 
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
 
@@ -244,9 +274,22 @@ open class GossipRouter(
     private fun isConnected(peerId: PeerId) = peers.any { it.peerId == peerId }
 
     override fun onPeerDisconnected(peer: PeerHandler) {
-        eventBroadcaster.notifyDisconnected(peer.peerId)
-        super.onPeerDisconnected(peer)
+        // the disconnect is notified even if reopening our outbound stream throws, and the first
+        // failure propagates with a later one suppressed in it
+        runAll(
+            {
+                peer.getOutboundHandler()?.also {
+                    outboundStreamDroppedHandler(it.stream, peer.getInboundHandler()?.stream?.connection)
+                }
+            },
+            {
+                eventBroadcaster.notifyDisconnected(peer.peerId)
+                super.onPeerDisconnected(peer)
+            }
+        )
     }
+
+    override fun outboundStreamRejected(rejected: Stream, kept: Stream) = outboundStreamRejectedHandler(rejected, kept)
 
     override fun releasePeerIdState(peer: PeerHandler) {
         // Both extension negotiation flags are keyed by peer id, so they are released here rather

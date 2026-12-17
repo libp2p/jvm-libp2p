@@ -5,12 +5,16 @@ import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.types.submitAsync
 import io.libp2p.etc.types.toVoidCompletableFuture
+import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
+import io.libp2p.transport.implementation.P2PChannelOverNetty
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.util.ReferenceCountUtil
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(P2PService::class.java)
 
@@ -65,6 +69,17 @@ abstract class P2PService(
         var aborted = false // indicates that stream was closed on init and [peerHandler] may not be initialized
         private var peerHandler: PeerHandler? = null
 
+        /**
+         * Whether the underlying channel is closed already. Unlike [closed] this is true as soon as
+         * the channel closes, before the channel unregistration reaches the event thread. Read from
+         * the [stream] rather than set up in [handlerAdded], so that it holds for subclasses
+         * overriding that without calling super. The Netty close future is preferred over
+         * [Stream.closeFuture], which may complete later, on the channel's event loop.
+         */
+        val isChannelClosed: Boolean
+            get() = (stream as? P2PChannelOverNetty)?.nettyChannel?.closeFuture()?.isDone
+                ?: stream.closeFuture().isDone
+
         override fun handlerAdded(ctx: ChannelHandlerContext?) {
             runOnEventThread {
                 streamAdded(this)
@@ -97,6 +112,16 @@ abstract class P2PService(
             runOnEventThread(peerHandler) {
                 this.ctx = null
                 streamDisconnected(this)
+            }
+        }
+
+        override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any) {
+            if (evt is RemoteWriteClosed) {
+                // The remote closed the stream, which over QUIC, or with a FIN on a muxer, only
+                // half-closes it here. Like go-libp2p-pubsub on EOF, the peer is gone then.
+                stream.close()
+            } else {
+                ctx.fireUserEventTriggered(evt)
             }
         }
 
@@ -212,13 +237,16 @@ abstract class P2PService(
         // mapping is not ours to remove.
         peerIdToPeerHandlerMapMutable.remove(peerHandler.peerId, peerHandler)
         // Teardown first, notification last: a listener throwing is not a reason to leave the
-        // peer's streams open or its state behind.
-        closePeerStreams(peerHandler)
-        releasePeerState(peerHandler)
-        if (wasConnected) {
-            releasePeerIdState(peerHandler)
-            onPeerDisconnected(peerHandler)
-        }
+        // peer's streams open or its state behind, nor is a teardown step throwing a reason to
+        // skip the ones after it or the notification. The first failure propagates, with any later
+        // ones suppressed in it. The peer id state goes before the notification, since that may
+        // bring the peer straight back and it must not inherit it.
+        runAll(
+            { closePeerStreams(peerHandler) },
+            { releasePeerState(peerHandler) },
+            { if (wasConnected) releasePeerIdState(peerHandler) },
+            { if (wasConnected) onPeerDisconnected(peerHandler) }
+        )
     }
 
     protected open fun streamException(stream: StreamHandler, cause: Throwable) {
@@ -333,6 +361,23 @@ abstract class P2PService(
         } catch (e: Exception) {
             onServiceException(peer, msg, e)
         }
+    }
+
+    /**
+     * Executes the code on the service event thread after [delay]
+     */
+    fun scheduleOnEventThread(delay: Duration, run: () -> Unit) {
+        executor.schedule(
+            {
+                try {
+                    run()
+                } catch (e: Exception) {
+                    onServiceException(null, null, e)
+                }
+            },
+            delay.toMillis(),
+            TimeUnit.MILLISECONDS
+        )
     }
 
     /**
