@@ -36,8 +36,10 @@ class ByteBufQueue {
         return Unpooled.wrappedBuffer(*allBuffers.toTypedArray())
     }
 
+    /** Releases the queued buffers. Does nothing the second time, as the buffers are gone then. */
     fun dispose() {
         data.forEach { it.release() }
+        data.clear()
     }
 
     fun readableBytes(): Int = data.sumOf { it.readableBytes() }

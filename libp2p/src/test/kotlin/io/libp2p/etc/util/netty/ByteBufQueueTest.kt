@@ -164,4 +164,16 @@ class ByteBufQueueTest {
         queue.push(allocateData("ghi"))
         assertThat(queue.take(100).readString()).isEqualTo("bcdefghi")
     }
+
+    @Test
+    fun `dispose releases each buffer once however many times it is called`() {
+        queue.push(allocateData("abc"))
+        queue.push(allocateData("def"))
+
+        queue.dispose()
+        queue.dispose()
+
+        // each buffer is left with the one reference the test holds, which cleanUpAndCheck checks
+        assertThat(queue.readableBytes()).isZero()
+    }
 }
