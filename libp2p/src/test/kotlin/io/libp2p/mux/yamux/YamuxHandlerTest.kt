@@ -8,6 +8,7 @@ import io.libp2p.etc.types.fromHex
 import io.libp2p.etc.types.toHex
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.mux.AckBacklogLimitExceededMuxerException
+import io.libp2p.mux.ClosedForWritingMuxerException
 import io.libp2p.mux.InvalidFrameMuxerException
 import io.libp2p.mux.MuxHandler
 import io.libp2p.mux.MuxHandlerAbstractTest
@@ -255,6 +256,73 @@ class YamuxHandlerTest : MuxHandlerAbstractTest() {
 
         val frame = readYamuxFrameOrThrow()
         assertThat(frame.flags).containsExactly(YamuxFlag.RST)
+    }
+
+    @Test
+    fun `writes after an overflow of the send buffer fail and closing the stream sends no second RST`() {
+        val handler = openStreamLocal()
+        readFrameOrThrow()
+        val bytes: (Int) -> ByteBuf = { "42".repeat(it).fromHex().toByteBuf(allocateBuf()) }
+
+        // the remote takes the whole send window and gives none back
+        assertThat(handler.ctx.writeAndFlush(bytes(initialWindowSize)).isSuccess).isTrue()
+        assertThat(handler.ctx.writeAndFlush(bytes(maxBufferedConnectionWrites + 1)).isSuccess).isFalse()
+
+        val nextWrite = handler.ctx.writeAndFlush(bytes(1))
+        assertThat(nextWrite.isSuccess).isFalse()
+        assertThat(nextWrite.cause()).isInstanceOf(ClosedForWritingMuxerException::class.java)
+
+        handler.ctx.close()
+        val frames = generateSequence { readYamuxFrame() }.toList()
+        frames.forEach { it.data?.release() }
+        assertThat(frames.filter { YamuxFlag.RST in it.flags }).hasSize(1)
+    }
+
+    @Test
+    fun `closing for writing a stream reset by a send buffer overflow sends nothing and does not fail`() {
+        val handler = openStreamLocal()
+        val streamId = readFrameOrThrow().streamId
+        overflowSendBuffer(handler)
+
+        val closeWrite = handler.ctx.disconnect()
+
+        assertThat(closeWrite.cause()).isNull()
+        assertThat(handler.ctx.channel().isActive).isFalse()
+        assertThat(readYamuxFrame()).isNull()
+        // nor does the remote giving back window
+        ech.writeInbound(YamuxFrame(streamId.toMuxId(), YamuxType.WINDOW_UPDATE, YamuxFlag.NONE, initialWindowSize.toLong()))
+        assertThat(readYamuxFrame()).isNull()
+    }
+
+    @Test
+    fun `stream reset by a send buffer overflow is closed by a remote RST`() {
+        val handler = openStreamLocal()
+        val streamId = readFrameOrThrow().streamId
+        overflowSendBuffer(handler)
+
+        resetStream(streamId)
+
+        assertThat(handler.ctx.channel().isOpen).isFalse()
+    }
+
+    @Test
+    fun `stream reset by a send buffer overflow and closed for writing is closed by a remote FIN`() {
+        val handler = openStreamLocal()
+        val streamId = readFrameOrThrow().streamId
+        overflowSendBuffer(handler)
+        handler.ctx.disconnect()
+
+        closeStream(streamId)
+
+        assertThat(handler.ctx.channel().isOpen).isFalse()
+    }
+
+    /** Takes the whole send window, which the remote gives none back of, then overflows the send buffer */
+    private fun overflowSendBuffer(handler: TestHandler) {
+        val bytes: (Int) -> ByteBuf = { "42".repeat(it).fromHex().toByteBuf(allocateBuf()) }
+        assertThat(handler.ctx.writeAndFlush(bytes(initialWindowSize)).isSuccess).isTrue()
+        assertThat(handler.ctx.writeAndFlush(bytes(maxBufferedConnectionWrites + 1)).isSuccess).isFalse()
+        generateSequence { readYamuxFrame() }.forEach { it.data?.release() }
     }
 
     @Test

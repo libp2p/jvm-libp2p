@@ -50,6 +50,7 @@ open class YamuxHandler(
         val receiveWindowSize = AtomicInteger(initialWindowSize)
         val sendBuffer = ByteBufQueue()
         var closedForWriting by Delegates.writeOnce(false)
+        var reset by Delegates.writeOnce(false)
 
         fun dispose() {
             sendBuffer.dispose()
@@ -141,6 +142,7 @@ open class YamuxHandler(
         }
 
         private fun drainBufferAndMaybeClose() {
+            if (reset) return
             val maxSendLength = min(max(0L, sendWindowSize.get()), Int.MAX_VALUE.toLong()).toInt()
             val data = sendBuffer.take(maxSendLength)
             sendWindowSize.addAndGet(-data.readableBytes().toLong())
@@ -156,6 +158,10 @@ open class YamuxHandler(
         }
 
         fun sendData(data: ByteBuf) {
+            if (reset) {
+                releaseMessage(data)
+                throw ClosedForWritingMuxerException(id)
+            }
             if (closedForWriting) {
                 throw ClosedForWritingMuxerException(id)
             }
@@ -180,6 +186,8 @@ open class YamuxHandler(
         fun onLocalClose() {
             // close stream immediately so not transferring buffered data
             sendBuffer.dispose()
+            if (reset) return
+            reset = true
             writeAndFlushFrame(YamuxFrame(id, YamuxType.DATA, YamuxFlag.RST.asSet, 0))
         }
     }
