@@ -19,10 +19,13 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
 
         var otherStreamHandler: StreamHandler? = null
 
-        override fun writeAndFlush(msg: Any): CompletableFuture<Unit> =
-            getOutboundHandler()?.ctx?.writeAndFlush(msg)?.toVoidCompletableFuture() ?: completedExceptionally(
+        override fun writeAndFlush(msg: Any): CompletableFuture<Unit> {
+            val outboundHandler = getOutboundHandler()
+            val ctx = outboundHandler?.ctx ?: return completedExceptionally(
                 SemiDuplexNoOutboundStreamException("No active outbound stream to write data $msg")
             )
+            return outboundHandler.closeOnWriteFailure(ctx.writeAndFlush(msg)).toVoidCompletableFuture()
+        }
 
         override fun isActive() = getOutboundHandler()?.ctx != null
 
