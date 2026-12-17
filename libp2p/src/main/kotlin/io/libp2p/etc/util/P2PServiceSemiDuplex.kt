@@ -39,12 +39,9 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
         when {
             peerHandler == null -> super.streamAdded(streamHandler)
             staleStream != null -> {
-                // the new stream gets a peer of its own even if dropping the stale one throws
-                try {
-                    streamDisconnected(staleStream)
-                } finally {
-                    super.streamAdded(streamHandler)
-                }
+                // the new stream gets a peer of its own even if dropping the stale one throws, and
+                // the first failure propagates with a later one suppressed in it
+                runAll({ streamDisconnected(staleStream) }, { super.streamAdded(streamHandler) })
             }
             peerHandler.otherStreamHandler != null -> {
                 rejectStream(streamHandler, peerHandler)

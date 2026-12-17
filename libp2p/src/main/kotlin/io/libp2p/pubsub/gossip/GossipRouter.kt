@@ -8,6 +8,7 @@ import io.libp2p.core.multiformats.Multiaddr
 import io.libp2p.core.pubsub.ValidationResult
 import io.libp2p.etc.types.*
 import io.libp2p.etc.util.P2PService
+import io.libp2p.etc.util.runAll
 import io.libp2p.pubsub.*
 import io.libp2p.pubsub.PubsubRpcLimits
 import org.slf4j.LoggerFactory
@@ -273,15 +274,19 @@ open class GossipRouter(
     private fun isConnected(peerId: PeerId) = peers.any { it.peerId == peerId }
 
     override fun onPeerDisconnected(peer: PeerHandler) {
-        // the disconnect is notified even if reopening our outbound stream throws
-        try {
-            peer.getOutboundHandler()?.also {
-                outboundStreamDroppedHandler(it.stream, peer.getInboundHandler()?.stream?.connection)
+        // the disconnect is notified even if reopening our outbound stream throws, and the first
+        // failure propagates with a later one suppressed in it
+        runAll(
+            {
+                peer.getOutboundHandler()?.also {
+                    outboundStreamDroppedHandler(it.stream, peer.getInboundHandler()?.stream?.connection)
+                }
+            },
+            {
+                eventBroadcaster.notifyDisconnected(peer.peerId)
+                super.onPeerDisconnected(peer)
             }
-        } finally {
-            eventBroadcaster.notifyDisconnected(peer.peerId)
-            super.onPeerDisconnected(peer)
-        }
+        )
     }
 
     override fun outboundStreamRejected(rejected: Stream, kept: Stream) = outboundStreamRejectedHandler(rejected, kept)

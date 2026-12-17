@@ -9,6 +9,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.Test
 import java.util.concurrent.ScheduledExecutorService
 
@@ -197,6 +198,21 @@ class P2PServiceDisconnectedPeerTest {
         assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
         assertThat(service.released).containsExactly(peer)
         assertThat(service.disconnected).containsExactly(peer)
+    }
+
+    @Test
+    fun `a teardown step failing after another one does not hide the earlier failure`() {
+        // The earlier one may be what left a stream open
+        val ourStreamHandler = service.addStream(stream(initiator = true))
+        service.addStream(stream(initiator = false))
+        service.failOnClose = true
+        service.failOnDisconnect = true
+
+        val thrown = catchThrowable { service.close(ourStreamHandler) }
+
+        assertThat(thrown).hasMessage("close failed")
+        assertThat(thrown.suppressed).singleElement().extracting { it.message }.isEqualTo("disconnect callback failed")
+        assertThat(service.teardown).containsExactly("released", "idReleased", "disconnected")
     }
 
     @Test
