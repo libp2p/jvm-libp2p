@@ -1,9 +1,7 @@
 package io.libp2p.pubsub.gossip
 
-import io.libp2p.core.Connection
 import io.libp2p.core.InternalErrorException
 import io.libp2p.core.PeerId
-import io.libp2p.core.Stream
 import io.libp2p.core.multiformats.Multiaddr
 import io.libp2p.core.pubsub.ValidationResult
 import io.libp2p.etc.types.*
@@ -119,30 +117,19 @@ open class GossipRouter(
     val eventBroadcaster = GossipRouterEventBroadcaster()
 
     /**
-     * Invoked on the event thread once a peer which had an outbound stream has been dropped, after
-     * both of its streams have been asked to close, with that outbound stream and the connection
-     * which carried the peer's inbound stream if it had one
+     * The outbound streams of the [Gossip] built on this router, told on the event thread once a
+     * peer which had an outbound stream has been dropped, after both of its streams have been asked
+     * to close
      */
-    private var outboundStreamDroppedHandler: (Stream, Connection?) -> Unit = { _, _ -> }
+    private var outboundStreams: SingleOutboundStreamPerPeer? = null
 
     /**
-     * Invoked on the event thread once our outbound stream has been rejected, with that stream and
-     * the outbound stream the peer already had, which stays in use
+     * Sets [outboundStreams] for the [Gossip] built on this router. Only one can be: a second one
+     * would take the router over, and the first would silently stop reopening its outbound streams.
      */
-    private var outboundStreamRejectedHandler: (Stream, Stream) -> Unit = { _, _ -> }
-
-    private var outboundStreamsAttached = false
-
-    /**
-     * Sets [outboundStreamDroppedHandler] and [outboundStreamRejectedHandler] for the [Gossip] built
-     * on this router. Only one can be: a second one would take the handlers over, and the first
-     * would silently stop reopening its outbound streams.
-     */
-    internal fun attachOutboundStreams(dropped: (Stream, Connection?) -> Unit, rejected: (Stream, Stream) -> Unit) {
-        check(!outboundStreamsAttached) { "A Gossip is built on this router already, it can't serve another one" }
-        outboundStreamsAttached = true
-        outboundStreamDroppedHandler = dropped
-        outboundStreamRejectedHandler = rejected
+    internal fun attachOutboundStreams(outboundStreams: SingleOutboundStreamPerPeer) {
+        check(this.outboundStreams == null) { "A Gossip is built on this router already, it can't serve another one" }
+        this.outboundStreams = outboundStreams
     }
 
     open val heartbeatInitialDelay: Duration = params.heartbeatInterval
@@ -279,7 +266,7 @@ open class GossipRouter(
         runAll(
             {
                 peer.getOutboundHandler()?.also {
-                    outboundStreamDroppedHandler(it.stream, peer.getInboundHandler()?.stream?.connection)
+                    outboundStreams?.streamDropped(it.stream, peer.getInboundHandler()?.stream?.connection)
                 }
             },
             {
@@ -288,8 +275,6 @@ open class GossipRouter(
             }
         )
     }
-
-    override fun outboundStreamRejected(rejected: Stream, kept: Stream) = outboundStreamRejectedHandler(rejected, kept)
 
     override fun releasePeerIdState(peer: PeerHandler) {
         // Both extension negotiation flags are keyed by peer id, so they are released here rather

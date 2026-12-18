@@ -5,6 +5,7 @@ import io.libp2p.pubsub.gossip.GossipRouter
 import io.libp2p.pubsub.gossip.GossipRouterEventListener
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.transport.implementation.StreamOverNetty
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import io.netty.channel.Channel
@@ -27,7 +28,9 @@ class P2PServiceSemiDuplexTest {
 
     @Test
     fun `stream added after the other stream of its peer was closed is kept when dropping the stale peer throws`() {
-        gossipRouterA.attachOutboundStreams({ _, _ -> throw RuntimeException("Test exception") }, { _, _ -> })
+        gossipRouterA.attachOutboundStreams(
+            mockk { every { streamDropped(any(), any()) } throws RuntimeException("Test exception") }
+        )
         val listener = mockk<GossipRouterEventListener>(relaxed = true)
         gossipRouterA.eventBroadcaster.listeners += listener
 

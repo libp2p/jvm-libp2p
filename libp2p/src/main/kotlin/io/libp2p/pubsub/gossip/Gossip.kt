@@ -40,12 +40,13 @@ class Gossip @JvmOverloads constructor(
 
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
             // Ready before the router sees the stream, as it may drop it right away. Failing to hand
-            // it over then fails the controller, which ends the attempt as a failed open.
+            // it over then ends the attempt as a drop of the stream.
             onReady(ch as Stream)
             return try {
                 this@Gossip.initChannel(ch, selectedProtocol)
             } catch (e: Exception) {
                 ch.close()
+                outboundStreams.streamDropped(ch, null)
                 CompletableFuture.failedFuture(e)
             }
         }
@@ -89,7 +90,7 @@ class Gossip @JvmOverloads constructor(
 
     // Last, after every property initializer: a Gossip that fails to build must not hold the router
     init {
-        router.attachOutboundStreams(outboundStreams::streamDropped, outboundStreams::streamRejected)
+        router.attachOutboundStreams(outboundStreams)
     }
 
     override fun handleConnection(conn: Connection) = outboundStreams.handleConnection(conn)
