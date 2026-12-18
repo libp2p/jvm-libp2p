@@ -196,7 +196,8 @@ internal class SingleOutboundStreamPerPeer(
         val opening =
             try {
                 streamOpener(conn) { stream -> synchronized(peers) { markReady(peer, attemptId, stream) } }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Errors included, or the attempt would never end
                 CompletableFuture.failedFuture<Unit>(e)
             }
         opening.whenComplete { _, err -> err?.also { openFailed(peer, attemptId, it) } }

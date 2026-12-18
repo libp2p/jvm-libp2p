@@ -44,7 +44,8 @@ class Gossip @JvmOverloads constructor(
             onReady(ch as Stream)
             return try {
                 this@Gossip.initChannel(ch, selectedProtocol)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Any failure, Errors included, as the attempt is over and nothing else reopens it
                 ch.close()
                 outboundStreams.streamDropped(ch, null)
                 CompletableFuture.failedFuture(e)

@@ -34,6 +34,9 @@ class SingleOutboundStreamPerPeerTest {
     /** Like a router executor which was shut down */
     private var schedulerRejects = false
 
+    /** Thrown by the opener on its next call, after recording the attempt */
+    private var openerThrows: Throwable? = null
+
     private val outboundStreams: SingleOutboundStreamPerPeer = SingleOutboundStreamPerPeer(
         { delay, task ->
             if (schedulerRejects) throw RejectedExecutionException()
@@ -43,6 +46,10 @@ class SingleOutboundStreamPerPeerTest {
     ) { conn, onReady ->
         val attempt = Attempt(now, conn, onReady)
         attempts += attempt
+        openerThrows?.also {
+            openerThrows = null
+            throw it
+        }
         // Keeps a test stuck in a reopen loop from overflowing the stack
         if (remoteClosesNegotiatedStreams && attempts.size <= MAX_ATTEMPTS) {
             streamReady()
@@ -289,6 +296,16 @@ class SingleOutboundStreamPerPeerTest {
         openFails(0, ConnectionClosedException())
 
         assertThat(openedOn).containsExactly(conn1, conn2)
+    }
+
+    @Test
+    fun `retries an attempt whose opener threw an Error`() {
+        val conn = newConnection()
+        openerThrows = AssertionError("Test error")
+
+        outboundStreams.handleConnection(conn)
+
+        assertThat(openedOn).containsExactly(conn, conn)
     }
 
     @Test

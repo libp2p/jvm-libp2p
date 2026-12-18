@@ -167,6 +167,35 @@ class GossipOutboundStreamTest {
         }
     }
 
+    @Test
+    fun `gossip reopens the stream when handing it to the router fails with an Error`() {
+        val failingGossip = Gossip(GossipRouterBuilder().build(), debugGossipHandler = ErrorOnFirstStreamHandler())
+        val failingHost = newHost { +failingGossip }
+        val negotiated = AtomicInteger()
+        startHosts { +AcceptingGossipProtocol(negotiated) }
+        failingHost.start().get(5, TimeUnit.SECONDS)
+        try {
+            failingHost.network.connect(remoteHost.peerId, remoteHost.listenAddresses()[0]).get(10, TimeUnit.SECONDS)
+
+            waitFor { negotiated.get() >= 2 }
+        } finally {
+            failingHost.stop().get(5, TimeUnit.SECONDS)
+        }
+    }
+
+    /**
+     * Fails adding the first stream to the router with an Error, as Netty asks whether the handler
+     * can be shared while adding it to the stream's pipeline
+     */
+    private class ErrorOnFirstStreamHandler : ChannelInboundHandlerAdapter() {
+        private val streams = AtomicInteger()
+
+        override fun isSharable(): Boolean {
+            if (streams.incrementAndGet() == 1) throw AssertionError("Test error")
+            return true
+        }
+    }
+
     /**
      * Accepts gossip streams, closing the first one as soon as it is negotiated
      */
@@ -176,6 +205,19 @@ class GossipOutboundStreamTest {
 
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
             if (negotiated.incrementAndGet() == 1) ch.close()
+            return CompletableFuture.completedFuture(Unit)
+        }
+    }
+
+    /**
+     * Accepts gossip streams and leaves them open, counting the ones opened to it
+     */
+    private class AcceptingGossipProtocol(val negotiated: AtomicInteger) : ProtocolBinding<Unit> {
+        override val protocolDescriptor =
+            ProtocolDescriptor(PubsubProtocol.values().map { it.announceStr })
+
+        override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
+            if (!ch.isInitiator) negotiated.incrementAndGet()
             return CompletableFuture.completedFuture(Unit)
         }
     }
