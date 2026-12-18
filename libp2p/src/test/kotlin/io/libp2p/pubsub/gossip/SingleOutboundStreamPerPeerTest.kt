@@ -34,6 +34,9 @@ class SingleOutboundStreamPerPeerTest {
     /** Like a router executor which was shut down */
     private var schedulerRejects = false
 
+    /** Thrown by the opener on its next call, after recording the attempt */
+    private var openerThrows: Throwable? = null
+
     private val outboundStreams: SingleOutboundStreamPerPeer = SingleOutboundStreamPerPeer(
         { delay, task ->
             if (schedulerRejects) throw RejectedExecutionException()
@@ -43,6 +46,10 @@ class SingleOutboundStreamPerPeerTest {
     ) { conn, onReady ->
         val attempt = Attempt(now, conn, onReady)
         attempts += attempt
+        openerThrows?.also {
+            openerThrows = null
+            throw it
+        }
         // Keeps a test stuck in a reopen loop from overflowing the stack
         if (remoteClosesNegotiatedStreams && attempts.size <= MAX_ATTEMPTS) {
             streamReady()
@@ -123,8 +130,8 @@ class SingleOutboundStreamPerPeerTest {
         val conn = newConnection()
         outboundStreams.handleConnection(conn)
 
-        // Gossip.initChannel hands the stream to the router, which drops it right away, before the
-        // opener future completes on the thread which ran initChannel
+        // Gossip's outbound binding hands the stream to the router, which drops it right away,
+        // before the opener future completes on the thread which ran the binding
         streamReady()
         streamDropped()
         assertThat(openedOn).containsExactly(conn, conn)
@@ -162,7 +169,7 @@ class SingleOutboundStreamPerPeerTest {
         outboundStreams.handleConnection(conn)
         streamReady()
 
-        // Like a gossip stream opened through Host.newStream
+        // Like a gossip stream added to the router directly
         outboundStreams.streamDropped(newStream(conn), null)
 
         assertThat(openedOn).containsExactly(conn)
@@ -289,6 +296,16 @@ class SingleOutboundStreamPerPeerTest {
         openFails(0, ConnectionClosedException())
 
         assertThat(openedOn).containsExactly(conn1, conn2)
+    }
+
+    @Test
+    fun `retries an attempt whose opener threw an Error`() {
+        val conn = newConnection()
+        openerThrows = AssertionError("Test error")
+
+        outboundStreams.handleConnection(conn)
+
+        assertThat(openedOn).containsExactly(conn, conn)
     }
 
     @Test
