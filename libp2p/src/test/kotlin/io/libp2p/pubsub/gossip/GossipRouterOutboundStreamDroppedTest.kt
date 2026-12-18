@@ -8,7 +8,8 @@ import io.libp2p.pubsub.PubsubProtocol.Gossip_V_1_3
 import io.libp2p.pubsub.TestRouter
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.transport.implementation.StreamOverNetty
-import io.netty.channel.Channel
+import io.mockk.every
+import io.mockk.mockk
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -21,15 +22,13 @@ class GossipRouterOutboundStreamDroppedTest {
     private val gossipRouterA = routerA.router as GossipRouter
 
     private val drops = CopyOnWriteArrayList<Pair<Stream, Connection?>>()
-    private val rejections = CopyOnWriteArrayList<Pair<Channel, Channel>>()
 
-    // the router takes its handlers once, so a test replaces this one to change what a drop does
+    // the router takes its outbound streams once, so a test replaces this to change what a drop does
     private var onDrop: (Stream, Connection?) -> Unit = { stream, conn -> drops += stream to conn }
 
     init {
         gossipRouterA.attachOutboundStreams(
-            { stream, conn -> onDrop(stream, conn) },
-            { rejected, kept -> rejections += rejected.channel to kept.channel }
+            mockk { every { streamDropped(any(), any()) } answers { onDrop(firstArg(), secondArg()) } }
         )
     }
 
@@ -70,45 +69,13 @@ class GossipRouterOutboundStreamDroppedTest {
     }
 
     @Test
-    fun `notifies our stream rejected as a duplicate with the outbound stream the peer had`() {
-        val outbound = routerA.connect(routerB)
-        waitFor { peerStreams() == 1 }
-
-        val duplicate = routerA.connect(routerB)
-
-        waitFor { rejections.isNotEmpty() }
-        assertThat(rejections).containsExactly(duplicate.ch1 to outbound.ch1)
-    }
-
-    @Test
-    fun `notifies our stream rejected as a third one with the outbound stream the peer had`() {
-        val outbound = routerA.connect(routerB)
-        routerB.connect(routerA)
-        waitFor { peerStreams() == 2 }
-
-        val third = routerA.connect(routerB)
-
-        waitFor { rejections.isNotEmpty() }
-        assertThat(rejections).containsExactly(third.ch1 to outbound.ch1)
-    }
-
-    @Test
-    fun `doesn't notify an inbound stream rejected as a duplicate`() {
-        routerB.connect(routerA)
-        waitFor { peerStreams() == 1 }
-
-        val duplicate = routerB.connect(routerA)
-
-        waitFor { !duplicate.ch2.isOpen }
-        assertThat(rejections).isEmpty()
-    }
-
-    @Test
     fun `notifies the drop of a peer even when releasing its state throws`() {
         val throwingRouter = TestRouter("C", ThrowingReleaseRouterBuilder().build())
         val gossipRouterC = throwingRouter.router as GossipRouter
         val dropsC = CopyOnWriteArrayList<Stream>()
-        gossipRouterC.attachOutboundStreams({ stream, _ -> dropsC += stream }, { _, _ -> })
+        gossipRouterC.attachOutboundStreams(
+            mockk { every { streamDropped(any(), any()) } answers { dropsC += firstArg<Stream>() } }
+        )
         val outbound = throwingRouter.connect(routerB)
         val inbound = routerB.connect(throwingRouter)
         waitFor { gossipRouterC.submitOnEventThread { gossipRouterC.peers.size }.get(5, TimeUnit.SECONDS) == 1 }

@@ -169,60 +169,20 @@ class SingleOutboundStreamPerPeerTest {
     }
 
     @Test
-    fun `reopens the stream when the router drops the stream it kept after rejecting ours`() {
-        val conn = newConnection()
-        outboundStreams.handleConnection(conn)
-        streamReady()
-
-        // The router had a stream of ours from before, rejected the new one and drops the old one
-        // before the close of the new one went through
-        val kept = newStream(conn)
-        outboundStreams.streamRejected(attempts[0].stream, kept)
-        outboundStreams.streamDropped(kept, null)
-
-        assertThat(openedOn).containsExactly(conn, conn)
-    }
-
-    @Test
-    fun `doesn't count the drop of the stream the router kept as a short-lived one of ours`() {
-        val conn = newConnection()
-        outboundStreams.handleConnection(conn)
-        openFails(0)
-        streamReady()
-
-        // The kept stream predates ours, so its drop right after doesn't extend the failure streak
-        val kept = newStream(conn)
-        outboundStreams.streamRejected(attempts[1].stream, kept)
-        outboundStreams.streamDropped(kept, null)
-
-        assertThat(attemptTimes).containsExactly(0, 0, 0)
-        assertThat(scheduledTasks).isEmpty()
-    }
-
-    @Test
     fun `retries a stream the router couldn't be handed once it was ready`() {
         val conn = newConnection()
         outboundStreams.handleConnection(conn)
-
-        streamReady()
         openFails(0)
 
-        assertThat(openedOn).containsExactly(conn, conn)
-    }
-
-    @Test
-    fun `doesn't take the stream the router kept for another stream it rejected`() {
-        val conn = newConnection()
-        outboundStreams.handleConnection(conn)
+        // Gossip drops the stream it couldn't hand to the router, then the attempt's future fails
         streamReady()
-
-        val kept = newStream(conn)
-        outboundStreams.streamRejected(newStream(conn), kept)
-        outboundStreams.streamDropped(kept, null)
-        assertThat(openedOn).containsExactly(conn)
-
         streamDropped()
-        assertThat(openedOn).containsExactly(conn, conn)
+        openFails(1)
+
+        // Short-lived, so a failure like the first one, retried after a delay
+        assertThat(attemptTimes).containsExactly(0, 0)
+        runNextScheduledTask()
+        assertThat(attemptTimes).containsExactly(0, 0, 1_000)
     }
 
     @Test
@@ -444,14 +404,6 @@ class SingleOutboundStreamPerPeerTest {
         streamDropped()
 
         assertThat(attemptTimes).containsExactly(0, 60_000)
-    }
-
-    @Test
-    fun `retries an attempt whose future completed without its stream being ready`() {
-        outboundStreams.handleConnection(newConnection())
-        attempts[0].opening.complete(Unit)
-
-        assertThat(attemptTimes).containsExactly(0, 0)
     }
 
     @Test

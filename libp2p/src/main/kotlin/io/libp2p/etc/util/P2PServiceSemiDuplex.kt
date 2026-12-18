@@ -2,7 +2,6 @@ package io.libp2p.etc.util
 
 import io.libp2p.core.BadPeerException
 import io.libp2p.core.SemiDuplexNoOutboundStreamException
-import io.libp2p.core.Stream
 import io.libp2p.etc.types.completedExceptionally
 import io.libp2p.etc.types.toVoidCompletableFuture
 import java.util.concurrent.CompletableFuture
@@ -47,14 +46,14 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
                 runAll({ streamDisconnected(staleStream) }, { super.streamAdded(streamHandler) })
             }
             peerHandler.otherStreamHandler != null -> {
-                rejectStream(streamHandler, peerHandler)
+                streamHandler.closeAbruptly()
                 throw BadPeerException(
                     "Third stream $stream for peer ${peerHandler.peerId} which already has " +
                         "${peerHandler.streamHandler.stream} and ${peerHandler.otherStreamHandler?.stream}. Closing it"
                 )
             }
             peerHandler.streamHandler.stream.isInitiator == stream.isInitiator -> {
-                rejectStream(streamHandler, peerHandler)
+                streamHandler.closeAbruptly()
                 throw BadPeerException(
                     "Duplicate stream $stream with initiator = ${stream.isInitiator} for peer " +
                         "${peerHandler.peerId} which already has ${peerHandler.streamHandler.stream}. Closing it"
@@ -78,20 +77,6 @@ abstract class P2PServiceSemiDuplex(executor: ScheduledExecutorService) : P2PSer
     private fun closedStream(peerHandler: SDPeerHandler): StreamHandler? =
         listOfNotNull(peerHandler.streamHandler, peerHandler.otherStreamHandler)
             .firstOrNull { it.isChannelClosed }
-
-    private fun rejectStream(streamHandler: StreamHandler, peerHandler: SDPeerHandler) {
-        streamHandler.closeAbruptly()
-        val kept = peerHandler.getOutboundHandler()
-        if (streamHandler.stream.isInitiator && kept != null) {
-            outboundStreamRejected(streamHandler.stream, kept.stream)
-        }
-    }
-
-    /**
-     * Invoked on the event thread once our outbound stream [rejected] was closed because the peer
-     * already has the outbound stream [kept], which stays in use
-     */
-    protected open fun outboundStreamRejected(rejected: Stream, kept: Stream) {}
 
     override fun streamActive(stream: StreamHandler) {
         if (!stream.aborted && stream == (stream.getPeerHandler() as SDPeerHandler).getOutboundHandler()) {

@@ -24,8 +24,7 @@ import java.util.concurrent.CompletableFuture
  * instead. From then on the stream is reopened over a connection to the peer which is still alive,
  * whenever opening it fails or the router drops the stream ([streamDropped]), until the peer has no
  * alive connection left. A drop of any other stream to the peer, such as one opened before the peer
- * reconnected, is ignored, except for the stream the router kept when it rejected ours
- * ([streamRejected]). A reopen tries the peer's connections in turn, starting after the one the
+ * reconnected, is ignored. A reopen tries the peer's connections in turn, starting after the one the
  * previous attempt was made on, which may well be on its way out without being closed yet.
  *
  * Reopening only once the router has dropped the peer, rather than as soon as our stream closes,
@@ -38,11 +37,13 @@ import java.util.concurrent.CompletableFuture
  *
  * Only one stream is opened at a time per peer. [streamOpener] is given the connection and a
  * callback, to be called with the negotiated stream just before it is handed to the router, which
- * ends the attempt: the router may drop the stream right away, and that drop must reopen it. The
- * future it returns only matters when it fails, before the callback was called. A peer not
- * supporting the protocol fails it with [NoSuchRemoteProtocolException], after which the stream
- * isn't opened again until the peer opens a stream of the protocol to us ([inboundStreamReady]). A
- * refusal of an attempt during which the peer did so already is retried instead.
+ * ends the attempt: the router may drop the stream right away, and that drop must reopen it. A
+ * stream which can't be handed to the router is reported as dropped ([streamDropped]) too. The
+ * future [streamOpener] returns must not complete normally before the callback was called, and only
+ * matters when it fails before that. A peer not supporting the protocol fails it with
+ * [NoSuchRemoteProtocolException], after which the stream isn't opened again until the peer opens a
+ * stream of the protocol to us ([inboundStreamReady]). A refusal of an attempt during which the
+ * peer did so already is retried instead.
  *
  * A failed open, or a stream dropped less than [SHORT_LIVED_STREAM] after it was ready, counts as a
  * failed attempt. The first one is retried straight away, so that losing the connection carrying
@@ -131,7 +132,8 @@ internal class SingleOutboundStreamPerPeer(
 
     /**
      * To be called once the router has dropped an outbound [stream] together with the peer's
-     * inbound stream, after both were asked to close.
+     * inbound stream, after both were asked to close, or once [stream] was closed because it couldn't
+     * be handed to the router.
      *
      * @param preferredConnection the connection to reopen the stream over if still alive, the one
      * which carried the inbound stream
@@ -175,22 +177,6 @@ internal class SingleOutboundStreamPerPeer(
         openStream(peer, conn, attemptId)
     }
 
-    /**
-     * To be called once the router has rejected our outbound stream [rejected] because the peer
-     * already had the outbound stream [kept]. [kept] then stands for ours, so that the router
-     * dropping it reopens the stream.
-     */
-    fun streamRejected(rejected: Stream, kept: Stream) {
-        synchronized(peers) {
-            val peer = peers[rejected.remotePeerId()] ?: return
-            if (peer.outbound != Outbound.OPEN || peer.stream !== rejected) return
-            logger.debug("Outbound stream to {} rejected for the one it had already, taking that one", peer.id)
-            peer.stream = kept
-            // kept predates ours, so it being dropped doesn't count as a short-lived stream
-            peer.readyAtMillis = currentTimeMillis() - SHORT_LIVED_STREAM.toMillis()
-        }
-    }
-
     private fun forgetConnection(peerId: PeerId, conn: Connection) {
         synchronized(peers) {
             val peer = peers[peerId] ?: return
@@ -207,27 +193,13 @@ internal class SingleOutboundStreamPerPeer(
     }
 
     private fun openStream(peer: Peer, conn: Connection, attemptId: Long) {
-        // Guarded by the lock
-        var readyStream: Stream? = null
         val opening =
             try {
-                streamOpener(conn) { stream ->
-                    synchronized(peers) {
-                        readyStream = stream
-                        markReady(peer, attemptId, stream)
-                    }
-                }
+                streamOpener(conn) { stream -> synchronized(peers) { markReady(peer, attemptId, stream) } }
             } catch (e: Exception) {
                 CompletableFuture.failedFuture<Unit>(e)
             }
-        opening.whenComplete { _, err ->
-            if (err != null) {
-                // The stream may have been ready and then failed to be handed to the router
-                openFailed(peer, attemptId, err) { peer.stream === readyStream }
-            } else {
-                openFailed(peer, attemptId, IllegalStateException("Stream opened without being ready")) { false }
-            }
-        }
+        opening.whenComplete { _, err -> err?.also { openFailed(peer, attemptId, it) } }
     }
 
     /** With the lock held */
@@ -238,17 +210,9 @@ internal class SingleOutboundStreamPerPeer(
         peer.readyAtMillis = currentTimeMillis()
     }
 
-    /**
-     * @param failedOnceReady with the lock held, whether the attempt failed after the stream was
-     * ready, while [Outbound.OPEN] rather than [Outbound.OPENING]
-     */
-    private fun openFailed(peer: Peer, attemptId: Long, err: Throwable, failedOnceReady: () -> Boolean) {
+    private fun openFailed(peer: Peer, attemptId: Long, err: Throwable) {
         val retry = synchronized(peers) {
-            if (!isCurrent(peer, Outbound.OPENING, attemptId) &&
-                !(isCurrent(peer, Outbound.OPEN, attemptId) && failedOnceReady())
-            ) {
-                return
-            }
+            if (!isCurrent(peer, Outbound.OPENING, attemptId)) return
             if (err.hasCauseOfType(NoSuchRemoteProtocolException::class) && peer.inboundDuringAttemptId != attemptId) {
                 logger.debug("{} doesn't support the protocol, not reopening the outbound stream", peer.id)
                 peer.outbound = Outbound.NONE

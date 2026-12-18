@@ -12,7 +12,6 @@ import io.libp2p.protocol.Ping
 import io.libp2p.pubsub.PubsubProtocol
 import io.libp2p.pubsub.gossip.builders.GossipRouterBuilder
 import io.libp2p.security.noise.NoiseXXSecureChannel
-import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.libp2p.transport.tcp.TcpTransport
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
@@ -23,7 +22,6 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -62,7 +60,7 @@ class GossipOutboundStreamTest {
 
     @Test
     fun `a second gossip can't be built on the router of another`() {
-        // It would take over the router's outbound stream handlers, and the first one would stop
+        // It would take over the router's outbound streams, and the first one would stop
         // reopening its streams
         assertThatThrownBy { Gossip(router) }.isInstanceOf(IllegalStateException::class.java)
     }
@@ -151,62 +149,6 @@ class GossipOutboundStreamTest {
     }
 
     @Test
-    fun `gossip reopens the stream after the router rejected it for one it had and dropped that one`() {
-        // The remote accepts gossip streams without a router of its own, so that it never rejects ours
-        val negotiated = AtomicInteger()
-        startHosts { +AcceptingGossipProtocol(negotiated) }
-        val heldStream = HoldInbound()
-        remoteHost.addStreamVisitor { stream ->
-            if (!stream.isInitiator && negotiated.get() == 0 && !heldStream.isAdded) {
-                stream.pushHandler(heldStream)
-            }
-        }
-        val connection1 = connect()
-        waitFor { heldStream.isAdded }
-        val connection2 = dialAdditionalConnection()
-        val connection1Thread = (connection1 as ConnectionOverNetty).nettyChannel.eventLoop()
-        assertThat(connection2.nettyChannel.eventLoop()).isNotSameAs(connection1Thread)
-
-        // A gossip stream opened by someone else over connection2, which the router takes as our
-        // outbound stream
-        val otherStream = gossipHost.newStream<Unit>(gossip.protocolDescriptor.announceProtocols, connection2)
-        otherStream.controller.get(5, TimeUnit.SECONDS)
-        Thread.sleep(200)
-
-        // The router rejects our stream as a duplicate of the other one, and the close of ours
-        // can't go through until connection1's thread is released
-        val eventThreadHeld = CountDownLatch(1)
-        router.runOnEventThread { eventThreadHeld.await(10, TimeUnit.SECONDS) }
-        heldStream.release()
-        waitFor { negotiated.get() == 2 }
-        Thread.sleep(200)
-        val connection1ThreadHeld = CountDownLatch(1)
-        connection1Thread.execute { connection1ThreadHeld.await(10, TimeUnit.SECONDS) }
-        eventThreadHeld.countDown()
-        router.submitOnEventThread { }.get(5, TimeUnit.SECONDS)
-
-        // The router drops the other stream before the close of ours went through
-        otherStream.stream.get().close().get(5, TimeUnit.SECONDS)
-        Thread.sleep(500)
-        connection1ThreadHeld.countDown()
-
-        waitFor { negotiated.get() == 3 }
-        assertThat(connection2.closeFuture()).isNotDone
-    }
-
-    /**
-     * [io.libp2p.core.Network.connect] reuses an existing connection, so a second one to the same
-     * peer has to be dialed via the transport directly.
-     */
-    private fun dialAdditionalConnection(): ConnectionOverNetty {
-        val addr = remoteHost.listenAddresses()[0]
-        val transport = gossipHost.network.transports.first { it.handles(addr) }
-        val connection = transport.dial(addr, gossipHost.network.connectionHandler).get(10, TimeUnit.SECONDS)
-        waitFor { remoteHost.network.connections.count { it.secureSession().remoteId == gossipHost.peerId } == 2 }
-        return connection as ConnectionOverNetty
-    }
-
-    @Test
     fun `gossip reopens the stream when the router couldn't be handed it`() {
         // A debug handler which can't be shared fails every stream after the first one
         val failingGossip = Gossip(GossipRouterBuilder().build(), debugGossipHandler = ChannelInboundHandlerAdapter())
@@ -234,48 +176,6 @@ class GossipOutboundStreamTest {
 
         override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
             if (negotiated.incrementAndGet() == 1) ch.close()
-            return CompletableFuture.completedFuture(Unit)
-        }
-    }
-
-    /**
-     * Holds what the stream reads until [release]
-     */
-    private class HoldInbound : ChannelInboundHandlerAdapter() {
-        private val held = mutableListOf<Any>()
-        private var released = false
-
-        @Volatile
-        private var ctx: ChannelHandlerContext? = null
-        val isAdded get() = ctx != null
-
-        override fun handlerAdded(ctx: ChannelHandlerContext) {
-            this.ctx = ctx
-        }
-
-        override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-            if (released) ctx.fireChannelRead(msg) else held += msg
-        }
-
-        fun release() {
-            val ctx = ctx!!
-            ctx.executor().execute {
-                released = true
-                held.forEach { ctx.fireChannelRead(it) }
-                held.clear()
-            }
-        }
-    }
-
-    /**
-     * Accepts gossip streams and leaves them open
-     */
-    private class AcceptingGossipProtocol(val negotiated: AtomicInteger) : ProtocolBinding<Unit> {
-        override val protocolDescriptor =
-            ProtocolDescriptor(PubsubProtocol.values().map { it.announceStr })
-
-        override fun initChannel(ch: P2PChannel, selectedProtocol: String): CompletableFuture<out Unit> {
-            negotiated.incrementAndGet()
             return CompletableFuture.completedFuture(Unit)
         }
     }
