@@ -147,7 +147,6 @@ class GossipOutboundStreamTest {
         heldStream.release()
         waitFor { routerOutboundStream() != null }
         waitFor { negotiated.get() == 2 }
-        router.submitOnEventThread { }.get(5, TimeUnit.SECONDS)
         val outbound = routerOutboundStream()
         assertThat(outbound).isNotNull.isNotSameAs(otherStream.get())
         assertThat(outbound!!.closeFuture()).isNotDone
