@@ -27,6 +27,11 @@ import java.util.concurrent.CompletableFuture
  * reconnected, is ignored. A reopen tries the peer's connections in turn, starting after the one the
  * previous attempt was made on, which may well be on its way out without being closed yet.
  *
+ * [Gossip] refuses outbound gossip streams it didn't open through [streamOpener], so the router
+ * never holds another outbound stream to the peer and never rejects ours for one. A stream added to
+ * the router directly, through [GossipRouter.addPeer], is outside that: the router may then close
+ * ours without dropping it, and it isn't reopened until the peer has no connection left.
+ *
  * Reopening only once the router has dropped the peer, rather than as soon as our stream closes,
  * matters: dropping the peer closes its inbound stream too, and the remote reopens its outbound
  * stream as a result. If our new stream reached the remote before that close, the remote would

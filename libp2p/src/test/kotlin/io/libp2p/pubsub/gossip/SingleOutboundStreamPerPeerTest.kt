@@ -130,8 +130,8 @@ class SingleOutboundStreamPerPeerTest {
         val conn = newConnection()
         outboundStreams.handleConnection(conn)
 
-        // Gossip.initChannel hands the stream to the router, which drops it right away, before the
-        // opener future completes on the thread which ran initChannel
+        // Gossip's outbound binding hands the stream to the router, which drops it right away,
+        // before the opener future completes on the thread which ran the binding
         streamReady()
         streamDropped()
         assertThat(openedOn).containsExactly(conn, conn)
@@ -169,7 +169,7 @@ class SingleOutboundStreamPerPeerTest {
         outboundStreams.handleConnection(conn)
         streamReady()
 
-        // Like a gossip stream opened through Host.newStream
+        // Like a gossip stream added to the router directly
         outboundStreams.streamDropped(newStream(conn), null)
 
         assertThat(openedOn).containsExactly(conn)
