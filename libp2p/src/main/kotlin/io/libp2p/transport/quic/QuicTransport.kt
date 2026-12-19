@@ -205,7 +205,7 @@ class QuicTransport(
     private var allocator by lazyVar { AdaptiveByteBufAllocator(true) }
 
     /** Issues and checks the tokens of our Retry packets, for every listener (see [ForeignTokenRetryHandler]). */
-    private val retryTokens = QuicRetryTokenHandler()
+    internal val retryTokens = QuicRetryTokenHandler()
 
     /** Set by the first [listen] or [dial]. From then on [streamMultistreamProtocol] can't change. */
     @Volatile
@@ -227,7 +227,7 @@ class QuicTransport(
 
     companion object {
         /** Length of the connection IDs the server codec picks, which our Retry packets must use too. */
-        private const val SERVER_CONNECTION_ID_LENGTH = 20
+        internal const val SERVER_CONNECTION_ID_LENGTH = 20
 
         @JvmStatic
         @JvmOverloads

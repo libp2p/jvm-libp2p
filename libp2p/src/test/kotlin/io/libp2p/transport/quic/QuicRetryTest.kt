@@ -1,13 +1,19 @@
 package io.libp2p.transport.quic
 
+import io.libp2p.core.ConnectionHandler
+import io.libp2p.core.crypto.KeyType
+import io.libp2p.core.crypto.generateKeyPair
+import io.libp2p.core.multiformats.Multiaddr
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.channel.socket.DatagramPacket
 import io.netty.handler.codec.quic.QuicTokenHandler
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
@@ -43,25 +49,55 @@ class QuicRetryTest {
         assertThat(reply.recipient()).isEqualTo(client)
         val retry = reply.content().toBytes()
         reply.release()
+        assertIsRetryFor(retry, tokens, client, SCID_LENGTH)
+        assertThat(channel.finish()).isFalse()
+    }
 
-        var i = 0
-        assertThat(retry[i].toInt() and 0xF0).isEqualTo(0xF0) // long header, Retry
-        i += 1
-        assertThat(retry.copyOfRange(i, i + 4)).isEqualTo(byteArrayOf(0, 0, 0, 1))
-        i += 4
-        assertThat(retry[i].toInt()).isEqualTo(clientScid.size)
-        assertThat(retry.copyOfRange(i + 1, i + 1 + clientScid.size)).isEqualTo(clientScid)
-        i += 1 + clientScid.size
-        assertThat(retry[i].toInt()).isEqualTo(SCID_LENGTH)
-        val newScid = retry.copyOfRange(i + 1, i + 1 + SCID_LENGTH)
-        i += 1 + SCID_LENGTH
-        val token = retry.copyOfRange(i, retry.size - 16)
-        val tag = retry.copyOfRange(retry.size - 16, retry.size)
+    @Test
+    fun `a QUIC listener answers an Initial carrying a foreign token with a Retry`() {
+        val transport = QuicTransport.ECDSA(generateKeyPair(KeyType.ECDSA).first, emptyList())
+        try {
+            transport.listen(Multiaddr("/ip4/127.0.0.1/udp/0/quic-v1"), ConnectionHandler { }, null)
+                .get(5, TimeUnit.SECONDS)
+            val listenAddress = transport.fromMultiaddr(transport.listenAddresses().single())
 
-        assertThat(tag).isEqualTo(retryIntegrityTag(odcid, retry.copyOfRange(0, retry.size - 16)))
-        val odcidOffset = tokens.validate(wrap(token), client, wrap(newScid))
-        assertThat(odcidOffset).isGreaterThanOrEqualTo(0)
-        assertThat(token.copyOfRange(odcidOffset, token.size)).isEqualTo(odcid)
+            DatagramSocket(InetSocketAddress("127.0.0.1", 0)).use { socket ->
+                socket.soTimeout = 5_000
+                val initial = initial(dcid = odcid, scid = clientScid, token = Random.nextBytes(90))
+                socket.send(java.net.DatagramPacket(initial, initial.size, listenAddress))
+
+                val reply = java.net.DatagramPacket(ByteArray(1500), 1500)
+                socket.receive(reply)
+
+                val retry = reply.data.copyOf(reply.length)
+                val clientAddress = socket.localSocketAddress as InetSocketAddress
+                assertIsRetryFor(retry, transport.retryTokens, clientAddress, QuicTransport.SERVER_CONNECTION_ID_LENGTH)
+            }
+        } finally {
+            transport.close().get(20, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `passes an Initial carrying our expired token on, which the codec still refuses`() {
+        val token = tokens.newToken(client, retryScid, odcid)
+        now += TimeUnit.SECONDS.toNanos(10) + 1
+
+        assertPassesThrough(initial(dcid = retryScid, scid = clientScid, token = token))
+        assertThat(isValid(token)).isFalse()
+    }
+
+    @Test
+    fun `releases the datagram when building the Retry fails`() {
+        val boom = IllegalStateException("boom")
+        val channel = EmbeddedChannel(ForeignTokenRetryHandler(QuicRetryTokenHandler { throw boom }, SCID_LENGTH))
+        val datagram = Unpooled.wrappedBuffer(initial(dcid = odcid, scid = clientScid, token = Random.nextBytes(90)))
+
+        assertThatThrownBy { channel.writeInbound(DatagramPacket(datagram, server, client)) }.isSameAs(boom)
+
+        assertThat(datagram.refCnt()).isZero()
+        assertThat(channel.readOutbound<Any>()).isNull()
+        assertThat(channel.readInbound<Any>()).isNull()
         assertThat(channel.finish()).isFalse()
     }
 
@@ -175,6 +211,37 @@ class QuicRetryTest {
     ): Boolean {
         val result: QuicTokenHandler.TokenValidationResult = tokens.validateToken(wrap(token), address, wrap(dcid))
         return result.isValid
+    }
+
+    /**
+     * Asserts [retry] is a QUIC v1 Retry answering an Initial from [clientScid] to [odcid]: sent to
+     * the client's SCID, with a new SCID of [scidLength] bytes, a token [tokenHandler] accepts from
+     * [clientAddress] for that SCID and that carries [odcid], and a valid integrity tag.
+     */
+    private fun assertIsRetryFor(
+        retry: ByteArray,
+        tokenHandler: QuicRetryTokenHandler,
+        clientAddress: InetSocketAddress,
+        scidLength: Int
+    ) {
+        var i = 0
+        assertThat(retry[i].toInt() and 0xF0).isEqualTo(0xF0) // long header, Retry
+        i += 1
+        assertThat(retry.copyOfRange(i, i + 4)).isEqualTo(byteArrayOf(0, 0, 0, 1))
+        i += 4
+        assertThat(retry[i].toInt()).isEqualTo(clientScid.size)
+        assertThat(retry.copyOfRange(i + 1, i + 1 + clientScid.size)).isEqualTo(clientScid)
+        i += 1 + clientScid.size
+        assertThat(retry[i].toInt()).isEqualTo(scidLength)
+        val newScid = retry.copyOfRange(i + 1, i + 1 + scidLength)
+        i += 1 + scidLength
+        val token = retry.copyOfRange(i, retry.size - 16)
+        val tag = retry.copyOfRange(retry.size - 16, retry.size)
+
+        assertThat(tag).isEqualTo(retryIntegrityTag(odcid, retry.copyOfRange(0, retry.size - 16)))
+        val odcidOffset = tokenHandler.validate(wrap(token), clientAddress, wrap(newScid))
+        assertThat(odcidOffset).isGreaterThanOrEqualTo(0)
+        assertThat(token.copyOfRange(odcidOffset, token.size)).isEqualTo(odcid)
     }
 
     private fun channel() = EmbeddedChannel(ForeignTokenRetryHandler(tokens, SCID_LENGTH))

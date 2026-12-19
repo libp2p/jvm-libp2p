@@ -74,18 +74,22 @@ internal class QuicRetryTokenHandler(
      * [address] for packets sent to [dcid] and it has not expired, or -1 otherwise.
      */
     fun validate(token: ByteBuf, address: InetSocketAddress, dcid: ByteBuf): Int {
+        if (!isOurs(token, address, dcid)) return -1
+        val age = nanoClock() - token.getLong(token.readerIndex() + TOKEN_ISSUED_AT_OFFSET)
+        return if (age in 0..TOKEN_LIFETIME_NANOS) TOKEN_ODCID_OFFSET else -1
+    }
+
+    /** Whether we issued [token] to [address] for packets sent to [dcid], whatever its age. */
+    fun isOurs(token: ByteBuf, address: InetSocketAddress, dcid: ByteBuf): Boolean {
         val length = token.readableBytes()
-        if (length !in TOKEN_ODCID_OFFSET + MIN_ORIGINAL_DCID_LENGTH..maxTokenLength()) return -1
+        if (length !in TOKEN_ODCID_OFFSET + MIN_ORIGINAL_DCID_LENGTH..maxTokenLength()) return false
         val start = token.readerIndex()
-        if (token.getByte(start) != TOKEN_MAGIC) return -1
+        if (token.getByte(start) != TOKEN_MAGIC) return false
         val issuedAt = token.getLong(start + TOKEN_ISSUED_AT_OFFSET)
-        val age = nanoClock() - issuedAt
-        if (age !in 0..TOKEN_LIFETIME_NANOS) return -1
         val tokenMac = ByteArray(TOKEN_MAC_LENGTH).also { token.getBytes(start + TOKEN_MAC_OFFSET, it) }
         val odcid = ByteArray(length - TOKEN_ODCID_OFFSET).also { token.getBytes(start + TOKEN_ODCID_OFFSET, it) }
         val retryScid = ByteArray(dcid.readableBytes()).also { dcid.getBytes(dcid.readerIndex(), it) }
-        val expectedMac = mac(issuedAt, address, retryScid, odcid)
-        return if (MessageDigest.isEqual(tokenMac, expectedMac)) TOKEN_ODCID_OFFSET else -1
+        return MessageDigest.isEqual(tokenMac, mac(issuedAt, address, retryScid, odcid))
     }
 
     private fun mac(issuedAt: Long, address: InetSocketAddress, retryScid: ByteArray, odcid: ByteArray): ByteArray {
@@ -128,6 +132,11 @@ internal class QuicRetryTokenHandler(
  * and dropped; every other datagram is passed on untouched, so clients without a token connect
  * without the extra round trip.
  *
+ * An Initial carrying one of our tokens is passed on even once the token has expired: a client
+ * puts it in every Initial after our Retry, including retransmits to a connection the codec has
+ * already created, and the codec routes those by connection ID. The codec still refuses an expired
+ * token for a new connection.
+ *
  * [retryScidLength] must be the codec's local connection ID length: after the Retry, the client
  * sends to the Retry's source connection ID, and the codec uses that as the connection's own ID.
  */
@@ -139,16 +148,24 @@ internal class ForeignTokenRetryHandler(
     private val random = SecureRandom()
 
     override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-        if (msg is DatagramPacket) {
-            val retry = retryFor(msg.content(), msg.sender())
-            if (retry != null) {
-                logger.debug("Sending a Retry to {}, whose Initial carried a token we did not issue", msg.sender())
-                msg.release()
-                ctx.writeAndFlush(DatagramPacket(Unpooled.wrappedBuffer(retry), msg.sender()))
-                return
-            }
+        if (msg !is DatagramPacket) {
+            ctx.fireChannelRead(msg)
+            return
         }
-        ctx.fireChannelRead(msg)
+        val sender = msg.sender()
+        val retry = try {
+            retryFor(msg.content(), sender)
+        } catch (e: Throwable) {
+            msg.release()
+            throw e
+        }
+        if (retry == null) {
+            ctx.fireChannelRead(msg)
+            return
+        }
+        msg.release()
+        logger.debug("Sending a Retry to {}, whose Initial carried a token we did not issue", sender)
+        ctx.writeAndFlush(DatagramPacket(Unpooled.wrappedBuffer(retry), sender))
     }
 
     /** Returns the Retry packet to answer [datagram] with, or null to pass it on. */
@@ -179,7 +196,7 @@ internal class ForeignTokenRetryHandler(
         i += varintLength
         if (tokenLength == 0L || tokenLength > datagram.writerIndex() - i) return null
         val token = datagram.slice(i, tokenLength.toInt())
-        if (tokens.validate(token, sender, dcid) >= 0) return null
+        if (tokens.isOurs(token, sender, dcid)) return null
 
         return retryPacket(sender, dcid.toBytes(), scid.toBytes())
     }
