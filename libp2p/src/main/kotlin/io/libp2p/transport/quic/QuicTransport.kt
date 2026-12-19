@@ -27,7 +27,6 @@ import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.libp2p.transport.implementation.NettyTransport
 import io.netty.bootstrap.Bootstrap
 import io.netty.buffer.AdaptiveByteBufAllocator
-import io.netty.buffer.ByteBuf
 import io.netty.channel.*
 import io.netty.channel.nio.NioIoHandler
 import io.netty.channel.socket.nio.NioDatagramChannel
@@ -205,6 +204,9 @@ class QuicTransport(
     }
     private var allocator by lazyVar { AdaptiveByteBufAllocator(true) }
 
+    /** Issues and checks the tokens of our Retry packets, for every listener (see [ForeignTokenRetryHandler]). */
+    private val retryTokens = QuicRetryTokenHandler()
+
     /** Set by the first [listen] or [dial]. From then on [streamMultistreamProtocol] can't change. */
     @Volatile
     private var started = false
@@ -224,6 +226,9 @@ class QuicTransport(
         }
 
     companion object {
+        /** Length of the connection IDs the server codec picks, which our Retry packets must use too. */
+        private const val SERVER_CONNECTION_ID_LENGTH = 20
+
         @JvmStatic
         @JvmOverloads
         fun Ed25519(k: PrivKey, p: List<ProtocolBinding<*>>, config: QuicConfig = QuicConfig()): QuicTransport {
@@ -300,6 +305,7 @@ class QuicTransport(
             .handler(
                 nettyInitializer {
                     registerChannel(it.channel)
+                    it.addLastLocal(ForeignTokenRetryHandler(retryTokens, SERVER_CONNECTION_ID_LENGTH))
                     it.addLastLocal(channelHandler)
                 }
             )
@@ -647,7 +653,8 @@ class QuicTransport(
             // connection's own event-loop thread, not the shared workerGroup
             // (https://github.com/libp2p/jvm-libp2p/issues/523).
             .sslTaskExecutor(ImmediateEventExecutor.INSTANCE)
-            .tokenHandler(NoTokenHandler())
+            .localConnectionIdLength(SERVER_CONNECTION_ID_LENGTH)
+            .tokenHandler(retryTokens)
             .handler(
                 nettyInitializer {
                     val connection = ConnectionOverNetty(it.channel, this@QuicTransport, false)
@@ -824,20 +831,6 @@ class QuicTransport(
             val stream = createStream(ch, connection, false)
             val streamHandler = handler.createMultistream(protocols).toStreamHandler()
             streamHandler.handleStream(stream)
-        }
-    }
-
-    class NoTokenHandler : QuicTokenHandler {
-        override fun writeToken(out: ByteBuf?, dcid: ByteBuf?, address: InetSocketAddress?): Boolean {
-            return false
-        }
-
-        override fun validateToken(token: ByteBuf?, address: InetSocketAddress?): Int {
-            return -1
-        }
-
-        override fun maxTokenLength(): Int {
-            return 0
         }
     }
 
