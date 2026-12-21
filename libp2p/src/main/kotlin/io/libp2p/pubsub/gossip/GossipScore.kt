@@ -229,6 +229,9 @@ class DefaultGossipScore(
         refreshTask = executor.scheduleAtFixedRate({ refreshScores() }, refreshPeriod, refreshPeriod, TimeUnit.MILLISECONDS)
     }
 
+    @VisibleForTesting
+    internal fun trackedIpCount() = peerIPToId.ipCount
+
     private fun getPeerScores(peerId: PeerId) =
         peerScores.computeIfAbsent(peerId) { PeerScores() }
 
@@ -390,12 +393,17 @@ class DefaultGossipScore(
     internal class PeerColocations {
         private val colocatedPeers = mutableMapOf<PeerIP, MutableSet<PeerId>>()
 
+        val ipCount get() = colocatedPeers.size
+
         fun add(peerId: PeerId, peerIp: PeerIP) {
             colocatedPeers.computeIfAbsent(peerIp) { mutableSetOf() } += peerId
         }
 
         fun remove(peerId: PeerId, peerIp: PeerIP) {
-            colocatedPeers[peerIp]?.also { it -= peerId }
+            colocatedPeers.computeIfPresent(peerIp) { _, peers ->
+                peers -= peerId
+                peers.ifEmpty { null }
+            }
         }
 
         fun getPeerCountForIp(ip: PeerIP) = colocatedPeers[ip]?.size ?: 0

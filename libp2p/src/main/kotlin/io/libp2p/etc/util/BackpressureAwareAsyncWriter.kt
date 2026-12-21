@@ -31,7 +31,7 @@ fun interface BackpressureAwareAsyncWriter {
                     val ret = CompletableFuture<Boolean>()
                     try {
                         channel.eventLoop().execute {
-                            channel.writeAndFlush(message).forwardTo(writePromise)
+                            outboundHandler.closeOnWriteFailure(channel.writeAndFlush(message)).forwardTo(writePromise)
                             ret.complete(channel.isWritable)
                         }
                     } catch (e: Exception) {
