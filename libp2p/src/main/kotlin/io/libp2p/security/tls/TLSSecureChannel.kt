@@ -320,6 +320,9 @@ fun verifyAndExtractIdentity(chain: Array<Certificate>): TlsPeerIdentity {
     if (extension == null) {
         throw InvalidTlsCertificateException("Certificate extension not present!")
     }
+    if (bcX509Cert.criticalExtensionOIDs.any { it != libp2pOid }) {
+        throw InvalidTlsCertificateException("Certificate contains an unsupported critical extension!")
+    }
     val input = ASN1InputStream(extension.extnValue.encoded)
     val wrapper = input.readObject() as DEROctetString
     val seq = ASN1InputStream(wrapper.octets).readObject() as DLSequence

@@ -1,14 +1,28 @@
 package io.libp2p.security.tls
 
 import io.libp2p.core.PeerId
+import io.libp2p.core.crypto.PrivKey
+import io.libp2p.crypto.Libp2pCrypto
 import io.libp2p.crypto.keys.generateEd25519KeyPair
+import org.bouncycastle.asn1.ASN1ObjectIdentifier
+import org.bouncycastle.asn1.DERNull
+import org.bouncycastle.asn1.DEROctetString
+import org.bouncycastle.asn1.DERSequence
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.cert.X509CertificateHolder
+import org.bouncycastle.cert.X509v3CertificateBuilder
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.bouncycastle.util.encoders.Hex
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.math.BigInteger
+import java.security.cert.X509Certificate
+import java.time.Instant
+import java.util.Date
 
 class CertificatesTest {
 
@@ -78,5 +92,45 @@ class CertificatesTest {
         val peerIdFromCert = verifyAndExtractPeerId(arrayOf(cert))
         val expectedPeerId = PeerId.fromPubKey(host.second)
         assertEquals(peerIdFromCert, expectedPeerId)
+    }
+
+    @Test
+    fun unknownCriticalExtensionIsRejected() {
+        val host = generateEd25519KeyPair()
+        val cert = buildCertWithExtraExtension(host.first, generateEd25519KeyPair().first, true)
+        assertThrows<InvalidTlsCertificateException> { verifyAndExtractPeerId(arrayOf(cert)) }
+    }
+
+    @Test
+    fun unknownNonCriticalExtensionIsIgnored() {
+        val host = generateEd25519KeyPair()
+        val cert = buildCertWithExtraExtension(host.first, generateEd25519KeyPair().first, false)
+        assertEquals(PeerId.fromPubKey(host.second), verifyAndExtractPeerId(arrayOf(cert)))
+    }
+
+    private fun buildCertWithExtraExtension(hostKey: PrivKey, subjectKey: PrivKey, critical: Boolean): X509Certificate {
+        val publicKeyAsn1 = getAsn1EncodedPublicKey(subjectKey.publicKey())
+        val now = Instant.now()
+        val name = X500Name("O=Test")
+        val libp2pExtension = DERSequence(
+            arrayOf(
+                DEROctetString(hostKey.publicKey().bytes()),
+                DEROctetString(hostKey.sign(certificatePrefix.plus(publicKeyAsn1)))
+            )
+        )
+        val builder = X509v3CertificateBuilder(
+            name,
+            BigInteger.ONE,
+            Date.from(now.minusSeconds(3600)),
+            Date.from(now.plusSeconds(3600)),
+            name,
+            SubjectPublicKeyInfo.getInstance(publicKeyAsn1)
+        )
+            .addExtension(ASN1ObjectIdentifier("1.3.6.1.4.1.53594.1.1"), false, libp2pExtension)
+            .addExtension(ASN1ObjectIdentifier("1.3.6.1.4.1.53594.1.99"), critical, DERNull.INSTANCE)
+        val signer = JcaContentSignerBuilder("Ed25519")
+            .setProvider(Libp2pCrypto.provider)
+            .build(getJavaKey(subjectKey))
+        return JcaX509CertificateConverter().getCertificate(builder.build(signer))
     }
 }
